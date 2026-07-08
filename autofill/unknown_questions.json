@@ -1,0 +1,50 @@
+{
+  "Please specify": {
+    "count": 1,
+    "kind": "text",
+    "required": false,
+    "options": null,
+    "platforms": [
+      "greenhouse"
+    ]
+  },
+  "Department": {
+    "count": 2,
+    "kind": "text",
+    "required": false,
+    "options": null,
+    "platforms": [
+      "greenhouse"
+    ]
+  },
+  "Please indicate whether you are either a citizen or resident of any of the following countries: Cuba, Iran, North Korea, Syria or Crimea Region of Ukraine. *": {
+    "count": 1,
+    "kind": "text",
+    "required": true,
+    "options": null,
+    "platforms": [
+      "greenhouse"
+    ]
+  },
+  "GitHub URL": {
+    "count": 1,
+    "kind": "text",
+    "required": false,
+    "options": null,
+    "platforms": [
+      "lever"
+    ]
+  },
+  "Yes": {
+    "count": 2,
+    "kind": "radio",
+    "required": true,
+    "options": [
+      "Yes",
+      "No"
+    ],
+    "platforms": [
+      "lever"
+    ]
+  }
+}

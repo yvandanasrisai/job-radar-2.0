@@ -1,0 +1,11 @@
+httpx
+beautifulsoup4
+python-dotenv
+schedule
+openpyxl
+anthropic
+reportlab
+flask
+rapidfuzz
+streamlit
+playwright
