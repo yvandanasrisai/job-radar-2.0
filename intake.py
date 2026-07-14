@@ -36,6 +36,48 @@ def clean_jd(text: str) -> str:
     return t.strip()
 
 
+# Heading detection for extract_qualifications — local regex, no API calls.
+_QUAL_HEAD_RE = re.compile(
+    r"(?:minimum|basic|preferred|required)\s+qualifications|qualifications|"
+    r"requirements|what you.{0,2}ll need|what you.{0,2}ll bring|"
+    r"what we.{0,2}re looking for|who you are|about you|must[- ]haves?|"
+    r"nice to have|skills\s*(?:&|and)\s*experience|what it takes|"
+    r"to be successful|you (?:have|are|bring)",
+    re.IGNORECASE)
+_OTHER_HEAD_RE = re.compile(
+    r"responsibilit|what you.{0,2}ll do|about (?:the|us|team|company|role)|"
+    r"benefits|perks|compensation|salary|pay (?:range|transparency)|why join|"
+    r"our (?:mission|values|culture)|equal opportunity|eeo|how to apply|"
+    r"interview process|what we offer|day in the life",
+    re.IGNORECASE)
+
+
+def extract_qualifications(jd_text: str) -> str:
+    """Pull the candidate-requirements sections (qualifications, requirements,
+    what-you-need) out of a JD. Pure local heuristics — zero API cost.
+    Returns '' when the JD has no recognizable section headers."""
+    lines = clean_jd(jd_text).split("\n")
+    out: list[str] = []
+    keep = False
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        heading_like = len(s) <= 70 and not s.endswith(".")
+        if heading_like and _QUAL_HEAD_RE.search(s):
+            keep = True
+            if out:
+                out.append("")
+            out.append(s)
+            continue
+        if heading_like and _OTHER_HEAD_RE.search(s):
+            keep = False
+            continue
+        if keep:
+            out.append(s)
+    return "\n".join(out).strip()
+
+
 def _now_scraped() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d") + " (scraped)"
 
@@ -73,7 +115,8 @@ def _job_id_for(url: str | None, jd_text: str) -> str:
 
 
 def intake(url: str | None = None, jd_text: str = "",
-           company: str = "", title: str = "") -> dict:
+           company: str = "", title: str = "",
+           location: str = "") -> dict:
     """Queue a manually-supplied job. Returns {status, job_id, ...}.
 
     Provide a URL, raw JD text, or both. Company/title are optional overrides;
@@ -84,6 +127,34 @@ def intake(url: str | None = None, jd_text: str = "",
 
     if not url and not jd_text:
         return {"status": "error", "error": "provide a URL or JD text"}
+
+    # ── LinkedIn URL canonicalization: search/collections URLs are list
+    # pages, not postings — extract currentJobId and rewrite to /jobs/view/,
+    # then pull the REAL title/company from the guest API. Without this the
+    # queue gets rows like "9 Data Scientist jobs in United States". ──
+    if url and "linkedin.com" in url.lower():
+        m = re.search(r"[?&]currentJobId=(\d{8,})", url)
+        if not m:
+            m = re.search(r"/jobs/view/(?:[^/]*-)?(\d{8,})", url)
+        if m:
+            url = f"https://www.linkedin.com/jobs/view/{m.group(1)}"
+        elif re.search(r"/jobs/(search|collections)", url):
+            return {"status": "error",
+                    "error": "that's a LinkedIn search/list page with no "
+                             "job selected — open the job itself and paste "
+                             "its /jobs/view/… URL"}
+        try:
+            from fetchers import _fetch_linkedin_job_data
+            data = _fetch_linkedin_job_data(
+                re.search(r"(\d{8,})", url).group(1))
+            if data:
+                title = title or data.get("title") or ""
+                company = company or data.get("company") or ""
+                location = location or data.get("location") or ""
+                if len(jd_text) < 200 and data.get("description"):
+                    jd_text = data["description"]
+        except Exception:
+            pass
 
     fetched_title = ""
     if url and len(jd_text) < 200:
@@ -96,6 +167,16 @@ def intake(url: str | None = None, jd_text: str = "",
     title = (title or "Manual entry").strip()[:200]
     company = (company or "").strip()[:120]
     job_id = _job_id_for(url, jd_text)
+
+    ats_platform = None
+    if url:
+        try:
+            from autofill.router import ats_platform_for
+            ats_platform = ats_platform_for(url)
+            if ats_platform == "linkedin":
+                ats_platform = None
+        except Exception:
+            pass
 
     if is_seen(job_id):
         return {"status": "duplicate", "job_id": job_id}
@@ -111,9 +192,11 @@ def intake(url: str | None = None, jd_text: str = "",
 
     save_scored_job(
         job_id=job_id, score=100, title=title, company=company,
-        url=url or "", location="", sponsorship="", source="Manual",
+        url=url or "", location=(location or "").strip()[:120],
+        sponsorship="", source="Manual",
         posted_at=job["posted_at"], tier="A", flag=None,
-        ghost_score=ghost_sc, description=clean_jd(jd_text)[:1500] or None,
+        ghost_score=ghost_sc, description=clean_jd(jd_text)[:6000] or None,
+        ats_platform=ats_platform,
     )
 
     prio = _MANUAL_PRIORITY - ghost_sc // 2
@@ -121,7 +204,8 @@ def intake(url: str | None = None, jd_text: str = "",
     if app_id is None:
         return {"status": "already_queued", "job_id": job_id}
     return {"status": "queued", "job_id": job_id, "app_id": app_id,
-            "priority": prio, "ghost_score": ghost_sc, "title": title}
+            "priority": prio, "ghost_score": ghost_sc, "title": title,
+            "ats_platform": ats_platform}
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import re
 import sys
 from collections import Counter
 
+import autofill.browser_bootstrap  # noqa: F401
 from playwright.sync_api import sync_playwright
 
 from autofill import answers as ans

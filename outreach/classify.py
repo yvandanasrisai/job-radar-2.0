@@ -44,6 +44,38 @@ def seniority_rank(title: str) -> int:
     return rank
 
 
+# Manager / hiring-lead terms → L2 (direct referral-or-opening ask).
+_MANAGER_TERMS = [
+    "manager", "lead", "head", "director", "vp", "vice president", "chief",
+    "principal", "staff", "founder", "cto", "ceo",
+]
+
+
+def is_manager(title: str) -> bool:
+    t = (title or "").lower()
+    return any(term in t for term in _MANAGER_TERMS)
+
+
+def assign_layer(title: str, is_utd_alum: bool) -> tuple[str | None, str]:
+    """Map a contact to an outreach layer by function.
+
+    Returns (layer, reason). layer is None when the title matches no layer
+    cleanly (a non-alum individual contributor) — the caller flags it for
+    manual review rather than guessing.
+
+      L1  recruiters / talent acquisition
+      L2  hiring / senior managers (non-recruiter)
+      L3  alumni (non-recruiter) — warmest, user's top priority
+    """
+    if is_recruiter(title):
+        return "L1", "recruiter"
+    if is_utd_alum:
+        return "L3", "alum"
+    if is_manager(title):
+        return "L2", "manager"
+    return None, "ic_no_layer"
+
+
 if __name__ == "__main__":
     samples = [
         "Senior Technical Recruiter", "Talent Acquisition Partner",

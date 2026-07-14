@@ -25,8 +25,10 @@ import priority
 # Spec §3 seniority-kill: any of these in the title => hard "senior" flag.
 # Stricter than scorer.py's title *penalty* — here it removes the job.
 # "Tech Lead" is intentionally killed too (matches "\bLead\b").
+# Roman-numeral levels III+ and L4+ are senior (I/II stay — entry/mid).
 _SENIOR_TITLE_RE = re.compile(
-    r'\b(?:Senior|Sr\.?|Staff|Principal|Lead|Manager|Director|Head\s+of|VP)\b',
+    r'\b(?:Senior|Sr\.?|Staff|Principal|Lead|Manager|Director|Head\s+of|VP'
+    r'|III|IV|V|VI|L[4-9])\b',
     re.IGNORECASE,
 )
 
@@ -45,6 +47,12 @@ def hard_filter(job: dict) -> str | None:
         return "senior"
     if _YOE_SKIP_RE.search(description):     # v1's 5+ years kill (per user)
         return "senior"
+
+    # ── Role family: engineer/developer titles outside DS/ML/AI are dropped
+    # ("HCM Engineer", "Sales Engineer" — user rule: only DS/ML/AI-adjacent) ──
+    from scorer import is_off_family_engineer
+    if is_off_family_engineer(title):
+        return "off_family"
 
     return None
 

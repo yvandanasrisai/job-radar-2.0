@@ -11,11 +11,30 @@ import re
 import time
 from urllib.parse import parse_qs, unquote, urlparse
 
+import autofill.browser_bootstrap  # noqa: F401
 from playwright.sync_api import sync_playwright
 
 from config import LINKEDIN_EMAIL, LINKEDIN_PASSWORD
 
 _NAV_TIMEOUT_MS = 45_000
+
+# LinkedIn shows these when a posting is closed / no longer accepting apps.
+_CLOSED_MARKERS = (
+    "no longer accepting applications",
+    "no longer accept applications",
+    "job is no longer available",
+    "no longer available",
+    "this job has been closed",
+    "job posting has expired",
+    "job posting is no longer",
+    "this position is no longer",
+    "page not found",
+    "job you were looking for",
+    "isn't available anymore",
+    "is not available anymore",
+    "job has been filled",
+    "application period has ended",
+)
 
 
 def _push(msg: str, title: str = "JobRadar LinkedIn", priority: str = "high"):
@@ -58,21 +77,29 @@ def ensure_login(page) -> bool:
     if _is_logged_in(page):
         return True
     if not (LINKEDIN_EMAIL and LINKEDIN_PASSWORD):
-        _push("LinkedIn session expired and no credentials in .env — "
+        _push("LinkedIn session expired and no credentials in .env - "
               "log in once in the autofill browser.")
         return False
 
     page.goto("https://www.linkedin.com/login", timeout=_NAV_TIMEOUT_MS,
               wait_until="domcontentloaded")
+    time.sleep(1.5)
     try:
-        # ids are randomized on the 2026 login page and a hidden duplicate
-        # form precedes the real one — select visible inputs by type
+        # 2026 UI: ids randomized; hidden duplicate form precedes the real one
         email_loc = page.locator(
             "input[type=email]:visible, "
-            "input[autocomplete*='username']:visible").first
-        pass_loc = page.locator("input[type=password]:visible").first
+            "input[autocomplete*='username']:visible, "
+            "input[name=session_key]:visible, "
+            "input[id*=username]:visible").first
+        email_loc.click()
+        email_loc.fill("")
         _human_type(email_loc, LINKEDIN_EMAIL)
         time.sleep(random.uniform(0.5, 1.2))
+        pass_loc = page.locator(
+            "input[type=password]:visible, "
+            "input[name=session_password]:visible").first
+        pass_loc.click()
+        pass_loc.fill("")
         _human_type(pass_loc, LINKEDIN_PASSWORD)
         time.sleep(random.uniform(0.4, 1.0))
         page.locator("button[type=submit]:visible, "
@@ -81,19 +108,18 @@ def ensure_login(page) -> bool:
         _push(f"LinkedIn login form interaction failed: {type(e).__name__}")
         return False
 
-    # the post-login redirect can take a while; poll instead of a fixed wait
-    for _ in range(20):
+    for _ in range(25):
         time.sleep(3)
         url = page.url.lower()
         if "checkpoint" in url or "challenge" in url or "captcha" in url:
-            _push("LinkedIn security check hit during login — open the "
+            _push("LinkedIn security check hit during login - open the "
                   "autofill browser once to clear it.")
             return False
         if "/login" not in url and _is_logged_in(page):
             return True
     if _is_logged_in(page):
         return True
-    _push("LinkedIn login did not complete (wrong password or new wall) — "
+    _push("LinkedIn login did not complete (wrong password or new wall) - "
           "check the autofill browser.")
     return False
 
@@ -129,6 +155,24 @@ _CTA_JS = """() => {
 }"""
 
 
+def _find_interest_button(page):
+    """'I'm interested' when no Apply CTA — may route to company ATS."""
+    for sel in ("button:has-text(\"I'm interested\")",
+                "button:has-text('Im interested')",
+                "a:has-text(\"I'm interested\")",
+                "button:has-text('Express interest')",
+                "a:has-text('Express interest')"):
+        loc = page.locator(sel)
+        for i in range(min(loc.count(), 3)):
+            btn = loc.nth(i)
+            try:
+                if btn.is_visible():
+                    return btn
+            except Exception:
+                continue
+    return None
+
+
 def _find_apply_button(page):
     """(locator, is_easy_apply) for a clickable apply CTA, or (None, False)."""
     for sel in ("button.jobs-apply-button",
@@ -150,13 +194,29 @@ def _find_apply_button(page):
     return None, False
 
 
-def resolve_external_apply(job_url: str, ctx=None) -> tuple[str | None, bool]:
+def _is_job_closed(page) -> bool:
+    """True when LinkedIn shows the posting is gone or not accepting apps."""
+    try:
+        body = (page.inner_text("body", timeout=5000) or "").lower()
+        if any(m in body for m in _CLOSED_MARKERS):
+            return True
+        # Dedicated closed-state banner (2026 UI)
+        closed = page.locator(
+            ".jobs-unavailable, [data-test-job-unavailable], "
+            "text=/no longer accepting/i"
+        )
+        if closed.count() and closed.first.is_visible():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def resolve_external_apply(job_url: str, ctx=None) -> tuple[str | None, bool, str | None]:
     """Open a LinkedIn posting signed-in and pull the external apply URL.
 
-    Returns (external_url | None, is_easy_apply). Easy Apply postings return
-    (None, True); login/checkpoint failures and unknowns return (None, False).
-    Pass an existing persistent context via `ctx` to batch several postings
-    in one browser session.
+    Returns (external_url | None, is_easy_apply, hint). hint is one of:
+    None (normal), 'closed' (posting unavailable), 'login_failed'.
     """
     if ctx is not None:
         return _resolve_in_ctx(ctx, job_url)
@@ -169,17 +229,25 @@ def resolve_external_apply(job_url: str, ctx=None) -> tuple[str | None, bool]:
             browser.close()
 
 
-def _resolve_in_ctx(ctx, job_url: str) -> tuple[str | None, bool]:
-    page = ctx.pages[0] if ctx.pages else ctx.new_page()
-    if not ensure_login(page):
-        return None, False
+def _resolve_job_page(ctx, job_url: str, *, keep_page_open: bool = False):
+    """Resolve one posting — caller must ensure login already.
 
-    page.goto(job_url, timeout=_NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    keep_page_open=False → (external_url, is_easy_apply, hint)
+    keep_page_open=True  → (ats_page, external_url, is_easy_apply, hint)
+    """
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    try:
+        page.goto(job_url, timeout=_NAV_TIMEOUT_MS, wait_until="domcontentloaded")
+    except Exception:
+        return (None, None, False, None) if keep_page_open else (None, False, None)
     time.sleep(random.uniform(2.5, 4.5))
     try:
         page.evaluate("window.scrollTo(0, 0)")
     except Exception:
         pass
+
+    if _is_job_closed(page):
+        return (None, None, False, "closed") if keep_page_open else (None, False, "closed")
 
     # Fast path: the offsite Apply CTA is an <a> whose href wraps the real
     # ATS URL in a linkedin.com/safety/go?url=... redirect — read it, no click.
@@ -192,16 +260,35 @@ def _resolve_in_ctx(ctx, job_url: str) -> tuple[str | None, bool]:
             final = _unwrap_redirect(c["href"])
             if (final.startswith("http")
                     and "linkedin.com" not in urlparse(final).netloc):
-                return final, False
+                if keep_page_open:
+                    ats_page = ctx.new_page()
+                    try:
+                        ats_page.goto(final, timeout=_NAV_TIMEOUT_MS,
+                                      wait_until="domcontentloaded")
+                        time.sleep(2)
+                    except Exception:
+                        try:
+                            ats_page.close()
+                        except Exception:
+                            pass
+                        return None, None, False, None
+                    return ats_page, final, False, None
+                return final, False, None
     if any("easy apply" in c["text"] for c in ctas):
-        return None, True
+        return (None, None, True, None) if keep_page_open else (None, True, None)
 
     # Click fallback (CTA rendered as a JS button with no href)
     btn, easy = _find_apply_button(page)
     if btn is None:
-        return None, False
+        btn = _find_interest_button(page)
+        easy = False
+    if btn is None:
+        if _is_job_closed(page):
+            return ((None, None, False, "closed") if keep_page_open
+                    else (None, False, "closed"))
+        return (None, None, False, None) if keep_page_open else (None, False, None)
     if easy:
-        return None, True
+        return (None, None, True, None) if keep_page_open else (None, True, None)
 
     # Offsite apply: the click opens the company site in a new tab (sometimes
     # after a "job search safety reminder" interstitial in the same tab).
@@ -239,7 +326,7 @@ def _resolve_in_ctx(ctx, job_url: str) -> tuple[str | None, bool]:
                             "button:has-text('Discard')").first.click(timeout=3000)
                     except Exception:
                         pass
-                    return None, True
+                    return (None, None, True, None) if keep_page_open else (None, True, None)
         except Exception:
             pass
 
@@ -256,14 +343,65 @@ def _resolve_in_ctx(ctx, job_url: str) -> tuple[str | None, bool]:
             break
         final = target.url
     final = _unwrap_redirect(target.url)
+    if final.startswith("http") and "linkedin.com" not in urlparse(final).netloc:
+        if keep_page_open:
+            return target, final, False, None
+        if new_page is not None:
+            try:
+                new_page.close()
+            except Exception:
+                pass
+        return final, False, None
+    if keep_page_open:
+        return None, None, False, None
     if new_page is not None:
         try:
             new_page.close()
         except Exception:
             pass
-    if final.startswith("http") and "linkedin.com" not in urlparse(final).netloc:
-        return final, False
-    return None, False
+    return None, False, None
+
+
+def _resolve_in_ctx(ctx, job_url: str) -> tuple[str | None, bool, str | None]:
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    if not ensure_login(page):
+        return None, False, "login_failed"
+    return _resolve_job_page(ctx, job_url, keep_page_open=False)
+
+
+def open_ats_from_linkedin(ctx, job_url: str):
+    """Navigate from a LinkedIn posting to the company ATS in *this* session.
+
+    Returns (ats_page, external_url, is_easy_apply, hint). ats_page stays open
+    for the caller to fill — unlike resolve-only helpers that close the tab.
+    """
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    if not ensure_login(page):
+        return None, None, False, "login_failed"
+    return _resolve_job_page(ctx, job_url, keep_page_open=True)
+
+
+def resolve_linkedin_batch(urls: list[str]) -> dict[str, tuple[str | None, bool, str | None]]:
+    """Login once, resolve many LinkedIn postings in a single browser session."""
+    out: dict[str, tuple[str | None, bool, str | None]] = {}
+    if not urls:
+        return out
+    from autofill.ats import _launch
+    with sync_playwright() as p:
+        ctx = _launch(p)
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            if not ensure_login(page):
+                return {u: (None, False, "login_failed") for u in urls}
+            for u in urls:
+                try:
+                    out[u] = _resolve_job_page(ctx, u)
+                except Exception as e:
+                    _push(f"LinkedIn resolve error: {type(e).__name__}")
+                    out[u] = (None, False, "error")
+        finally:
+            ctx.close()
+    return out
 
 
 if __name__ == "__main__":
@@ -271,5 +409,5 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("usage: python -m autofill.li_session <linkedin job url>")
         sys.exit(2)
-    url, easy = resolve_external_apply(sys.argv[1])
-    print(f"easy_apply={easy} external={url}")
+    url, easy, hint = resolve_external_apply(sys.argv[1])
+    print(f"easy_apply={easy} hint={hint} external={url}")

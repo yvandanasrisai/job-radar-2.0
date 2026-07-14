@@ -4,7 +4,10 @@ from config import DB_PATH, EXCEL_PATH
 
 
 def _conn():
-    return sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=10000")
+    return con
 
 
 def _now():
@@ -120,6 +123,19 @@ def init_db():
                 use_count    INTEGER DEFAULT 0
             )
         """)
+        # ── autofill v4: per-page orchestrator checkpoints (telemetry) ──
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS autofill_checkpoints (
+                id         INTEGER PRIMARY KEY,
+                app_id     INTEGER,
+                ts         TEXT,
+                state      TEXT,
+                platform   TEXT,
+                status     TEXT,
+                detail     TEXT,
+                screenshot TEXT
+            )
+        """)
         # Migrations for existing DBs
         for col, defn in [
             ("easy_apply",       "INTEGER DEFAULT 0"),
@@ -155,6 +171,16 @@ def init_db():
             ("submit_at",        "TEXT"),
             ("fill_attempts",    "INTEGER DEFAULT 0"),
             ("autofill_error",   "TEXT"),
+            # LinkedIn apply-url cache (resolve once, reuse on later cycles)
+            ("apply_url",        "TEXT"),
+            ("apply_platform",   "TEXT"),
+            ("resolve_attempts", "INTEGER DEFAULT 0"),
+            ("resolved_at",      "TEXT"),
+            # user drag-and-drop queue position ("My order" sort mode)
+            ("manual_rank",      "INTEGER"),
+            # autofill v3: validation gate + non-blocking submit watchdog
+            ("validation_errors", "TEXT"),
+            ("submit_started_at", "TEXT"),
         ]:
             try:
                 con.execute(f"ALTER TABLE applications ADD COLUMN {col} {defn}")
@@ -193,6 +219,144 @@ def set_state(key: str, value: str):
             "updated_at=excluded.updated_at",
             (key, value, _now()),
         )
+        con.commit()
+
+
+def record_checkpoint(app_id: int, state: str, status: str,
+                      platform: str = "", detail: str = "",
+                      screenshot: str = "") -> None:
+    """Append one orchestrator state-checkpoint row (telemetry — never raises)."""
+    try:
+        with _conn() as con:
+            con.execute("""
+                CREATE TABLE IF NOT EXISTS autofill_checkpoints (
+                    id INTEGER PRIMARY KEY, app_id INTEGER, ts TEXT,
+                    state TEXT, platform TEXT, status TEXT, detail TEXT,
+                    screenshot TEXT)
+            """)
+            con.execute(
+                "INSERT INTO autofill_checkpoints"
+                "(app_id, ts, state, platform, status, detail, screenshot) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (app_id, _now(), state, platform, status,
+                 (detail or "")[:500], screenshot or ""))
+            con.commit()
+    except Exception:
+        pass
+
+
+def get_checkpoints(app_id: int) -> list[dict]:
+    """All checkpoints for an application, oldest first (for the tracker)."""
+    with _conn() as con:
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute(
+                "SELECT * FROM autofill_checkpoints WHERE app_id=? ORDER BY id",
+                (app_id,)).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+
+def get_recent_checkpoints(limit: int = 30) -> list[dict]:
+    """Latest checkpoints across ALL apps (activity feed), newest first,
+    joined with company/title so the tracker can render a readable line."""
+    with _conn() as con:
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute("""
+                SELECT c.app_id, c.ts, c.state, c.platform, c.status, c.detail,
+                       s.company, s.title
+                FROM autofill_checkpoints c
+                LEFT JOIN applications a ON a.id = c.app_id
+                LEFT JOIN scored_jobs s ON s.job_id = a.job_id
+                ORDER BY c.id DESC LIMIT ?
+            """, (limit,)).fetchall()
+            return [dict(r) for r in rows]
+        except sqlite3.OperationalError:
+            return []
+
+
+def get_active_job() -> dict | None:
+    """The app currently being worked (tailoring/filling/submitting), with its
+    latest checkpoint — powers the tracker's NOW panel. None when idle."""
+    with _conn() as con:
+        con.row_factory = sqlite3.Row
+        try:
+            row = con.execute("""
+                SELECT a.id AS app_id, a.status, s.company, s.title
+                FROM applications a JOIN scored_jobs s ON s.job_id = a.job_id
+                WHERE a.status IN ('tailoring','filling','submitting')
+                ORDER BY a.id DESC LIMIT 1
+            """).fetchone()
+            if not row:
+                return None
+            out = dict(row)
+            ck = con.execute(
+                "SELECT state, status, detail, ts FROM autofill_checkpoints "
+                "WHERE app_id=? ORDER BY id DESC LIMIT 1",
+                (out["app_id"],)).fetchone()
+            out["checkpoint"] = dict(ck) if ck else None
+            return out
+        except sqlite3.OperationalError:
+            return None
+
+
+def status_counts() -> dict:
+    """Counts per application status + submitted-today (summary bar)."""
+    with _conn() as con:
+        counts: dict = {}
+        try:
+            for status, n in con.execute(
+                    "SELECT status, COUNT(*) FROM applications GROUP BY status"):
+                counts[status] = n
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            row = con.execute(
+                "SELECT COUNT(*) FROM applications "
+                "WHERE status='submitted' AND substr(submit_at,1,10)=?",
+                (today,)).fetchone()
+            counts["submitted_today"] = row[0] if row else 0
+        except sqlite3.OperationalError:
+            pass
+        return counts
+
+
+def clear_checkpoints(app_id: int) -> None:
+    """Drop prior checkpoints for a fresh run (keeps the table small)."""
+    try:
+        with _conn() as con:
+            con.execute("DELETE FROM autofill_checkpoints WHERE app_id=?",
+                        (app_id,))
+            con.commit()
+    except Exception:
+        pass
+
+
+def reset_stuck_autofill_jobs():
+    """Revert jobs left mid-run when autofill was killed (tailoring/filling).
+
+    Also restores `submitting` rows stuck >20 min back to filled_review so a
+    killed Approve & Submit child does not leave the queue wedged.
+    """
+    with _conn() as con:
+        con.execute(
+            "UPDATE applications SET status='queued' WHERE status='tailoring'")
+        con.execute(
+            "UPDATE applications SET status='ready' WHERE status='filling'")
+        # submitting watchdog: ISO timestamps compare lexicographically
+        try:
+            from datetime import timedelta
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+            con.execute(
+                """UPDATE applications SET status='filled_review',
+                       submit_started_at=NULL
+                     WHERE status='submitting'
+                       AND submit_started_at IS NOT NULL
+                       AND submit_started_at < ?""",
+                (cutoff,),
+            )
+        except sqlite3.OperationalError:
+            pass
         con.commit()
 
 
@@ -305,13 +469,26 @@ def get_unnotified_scored_jobs() -> list:
     ]
 
 
+# History-tab sort options → SQL (validated keys; never interpolate user text)
+_HISTORY_ORDERS = {
+    "newest_found": "sj.scored_at DESC",
+    "score": "sj.score DESC",
+    "posted": "sj.posted_at DESC, sj.scored_at DESC",
+}
+
+
 def get_all_scored_jobs(status: str | None = None, tier: str | None = None,
                         flag: str | None = None,
-                        priority_only: bool = False) -> list:
+                        priority_only: bool = False,
+                        search: str | None = None,
+                        order_by: str = "score",
+                        limit: int | None = None) -> list:
     """All scored jobs joined with their application row (for the tracker UI).
 
     `status` filters on applications.status; `tier`/`flag` filter scored_jobs.
-    A `flag` of "none" selects rows with no flag set.
+    A `flag` of "none" selects rows with no flag set. `search` matches
+    title/company (case-insensitive substring). `order_by` is one of
+    _HISTORY_ORDERS keys ('newest_found' | 'score' | 'posted').
     """
     where, params = [], []
     if tier:
@@ -324,7 +501,13 @@ def get_all_scored_jobs(status: str | None = None, tier: str | None = None,
         where.append("sj.priority_employer = 1")
     if status:
         where.append("app.status = ?"); params.append(status)
+    if search:
+        where.append("(sj.title LIKE ? OR sj.company LIKE ?)")
+        like = f"%{search.strip()}%"
+        params.extend([like, like])
     clause = ("WHERE " + " AND ".join(where)) if where else ""
+    order = _HISTORY_ORDERS.get(order_by, _HISTORY_ORDERS["score"])
+    lim = f" LIMIT {int(limit)}" if limit else ""
     with _conn() as con:
         rows = con.execute(
             f"""SELECT sj.job_id, sj.title, sj.company, sj.url, sj.score,
@@ -332,18 +515,19 @@ def get_all_scored_jobs(status: str | None = None, tier: str | None = None,
                        sj.best_resume, sj.ats_score, sj.tier, sj.flag,
                        sj.priority_employer, sj.ats_platform, sj.applied,
                        sj.notified, sj.scored_at,
-                       app.status, app.resume_link, app.ats_coverage_score
+                       app.status, app.resume_link, app.ats_coverage_score,
+                       app.id AS app_id, app.resume_filename, app.skip_reason
                 FROM scored_jobs sj
                 LEFT JOIN applications app ON sj.job_id = app.job_id
                 {clause}
-                ORDER BY sj.score DESC""",
+                ORDER BY {order}{lim}""",
             params,
         ).fetchall()
     cols = ["job_id", "title", "company", "url", "score", "sponsorship",
             "location", "source", "posted_at", "best_resume", "ats_score",
             "tier", "flag", "priority_employer", "ats_platform", "applied",
             "notified", "scored_at", "status", "resume_link",
-            "ats_coverage_score"]
+            "ats_coverage_score", "app_id", "resume_filename", "skip_reason"]
     return [dict(zip(cols, r)) for r in rows]
 
 
@@ -387,33 +571,95 @@ def enqueue_application(job_id: str, priority: int = 0) -> int | None:
         return cur.lastrowid
 
 
-def get_queue(statuses: tuple = ("queued", "needs_rewrite", "tailoring", "ready")) -> list:
-    """Live queue joined with job details, highest priority first."""
+_QUEUE_COLS = [
+    "app_id", "job_id", "status", "priority", "queued_at",
+    "resume_link", "resume_filename", "ats_coverage_score",
+    "base_resume", "skip_reason", "title", "company", "url", "score",
+    "tier", "sponsorship", "location", "source", "posted_at",
+    "priority_employer", "ghost_score", "description",
+    "suggested_resume", "ats_score", "screenshot_path",
+    "autofill_answers", "ats_platform", "apply_url", "apply_platform",
+    "resolve_attempts", "manual_rank", "validation_errors",
+    "autofill_error",
+]
+
+_QUEUE_SELECT = """
+    SELECT app.id, app.job_id, app.status, app.priority, app.queued_at,
+           app.resume_link, app.resume_filename, app.ats_coverage_score,
+           app.base_resume, app.skip_reason,
+           sj.title, sj.company, sj.url, sj.score, sj.tier,
+           sj.sponsorship, sj.location, sj.source, sj.posted_at,
+           sj.priority_employer, sj.ghost_score, {description_col},
+           sj.best_resume AS suggested_resume, sj.ats_score,
+           app.screenshot_path, {answers_col}, sj.ats_platform,
+           app.apply_url, app.apply_platform, app.resolve_attempts,
+           app.manual_rank, app.validation_errors, app.autofill_error
+    FROM applications app
+    JOIN scored_jobs sj ON app.job_id = sj.job_id
+    WHERE app.status IN ({marks})
+    ORDER BY app.priority DESC, app.queued_at ASC
+"""
+
+
+def get_queue(statuses: tuple = ("queued", "needs_rewrite", "tailoring", "ready"),
+              *, light: bool = False) -> list:
+    """Live queue joined with job details, highest priority first.
+
+    light=True omits heavy blobs (description, autofill_answers) for the tracker UI.
+    Column order MUST match SELECT order — has_* flags replace those blobs in-place.
+    """
     marks = ",".join("?" * len(statuses))
-    with _conn() as con:
-        rows = con.execute(
-            f"""SELECT app.id, app.job_id, app.status, app.priority, app.queued_at,
-                       app.resume_link, app.resume_filename, app.ats_coverage_score,
-                       app.base_resume, app.skip_reason,
-                       sj.title, sj.company, sj.url, sj.score, sj.tier,
-                       sj.sponsorship, sj.location, sj.source, sj.posted_at,
-                       sj.priority_employer, sj.ghost_score, sj.description,
-                       sj.best_resume AS suggested_resume, sj.ats_score,
-                       app.screenshot_path, app.autofill_answers, sj.ats_platform
-                FROM applications app
-                JOIN scored_jobs sj ON app.job_id = sj.job_id
-                WHERE app.status IN ({marks})
-                ORDER BY app.priority DESC, app.queued_at ASC""",
-            statuses,
-        ).fetchall()
-    cols = ["app_id", "job_id", "status", "priority", "queued_at",
+    if light:
+        # Keep SELECT positions identical to full query so zip(cols, row) stays aligned.
+        description_col = (
+            "CASE WHEN sj.description IS NOT NULL AND length(sj.description) > 20 "
+            "THEN 1 ELSE 0 END"
+        )
+        answers_col = (
+            "CASE WHEN app.autofill_answers IS NOT NULL "
+            "AND length(app.autofill_answers) > 4 "
+            "THEN 1 ELSE 0 END"
+        )
+        cols = [
+            "app_id", "job_id", "status", "priority", "queued_at",
             "resume_link", "resume_filename", "ats_coverage_score",
             "base_resume", "skip_reason", "title", "company", "url", "score",
             "tier", "sponsorship", "location", "source", "posted_at",
-            "priority_employer", "ghost_score", "description",
+            "priority_employer", "ghost_score", "has_description",
             "suggested_resume", "ats_score", "screenshot_path",
-            "autofill_answers", "ats_platform"]
+            "has_answers", "ats_platform", "apply_url", "apply_platform",
+            "resolve_attempts", "manual_rank", "validation_errors",
+            "autofill_error",
+        ]
+    else:
+        description_col = "sj.description"
+        answers_col = "app.autofill_answers"
+        cols = list(_QUEUE_COLS)
+    with _conn() as con:
+        rows = con.execute(
+            _QUEUE_SELECT.format(
+                description_col=description_col,
+                answers_col=answers_col,
+                marks=marks,
+            ),
+            statuses,
+        ).fetchall()
     return [dict(zip(cols, r)) for r in rows]
+
+
+def get_queue_card_detail(app_id: int) -> dict:
+    """Fetch heavy per-card fields on demand (JD text, stored answers)."""
+    with _conn() as con:
+        row = con.execute(
+            """SELECT sj.description, app.autofill_answers
+               FROM applications app
+               JOIN scored_jobs sj ON app.job_id = sj.job_id
+               WHERE app.id=?""",
+            (app_id,),
+        ).fetchone()
+    if not row:
+        return {}
+    return {"description": row[0], "autofill_answers": row[1]}
 
 
 def set_application_status(app_id: int, status: str, error: str | None = None):
@@ -423,6 +669,148 @@ def set_application_status(app_id: int, status: str, error: str | None = None):
             (status, error, app_id),
         )
         con.commit()
+
+
+def set_resolved_apply(app_id: int, url: str, platform: str):
+    """Persist a successful LinkedIn → ATS resolution for reuse on later cycles."""
+    with _conn() as con:
+        con.execute(
+            """UPDATE applications SET apply_url=?, apply_platform=?,
+               resolved_at=? WHERE id=?""",
+            (url, platform, _now(), app_id),
+        )
+        con.commit()
+
+
+def clear_resolved_apply(app_id: int):
+    """Drop a cached apply-URL resolution (stale/poisoned) so the next cycle
+    re-resolves it from the source posting."""
+    with _conn() as con:
+        con.execute(
+            """UPDATE applications SET apply_url=NULL, apply_platform=NULL,
+               resolved_at=NULL, resolve_attempts=0 WHERE id=?""",
+            (app_id,),
+        )
+        con.commit()
+
+
+def repair_poisoned_apply_cache() -> dict:
+    """One-time repair after the resolver bug that scanned the wrong page
+    (it read the Apply CTA off the LinkedIn feed instead of the job posting,
+    so many jobs cached the same unrelated ad URL — e.g. a Fidelity careers
+    ad — and their 'filled_review' screenshots show that page, not the job's
+    ATS form). Clears three classes of damage, idempotently:
+
+    1. cached apply_url still on linkedin.com (never a fillable destination);
+    2. one identical apply_url cached for applications at *different*
+       companies (feed-ad cross-contamination);
+    3. filled_review rows whose stored answers contain no actually filled
+       field (the fill ran against the wrong page) → back to ready.
+
+    Also requeues LinkedIn jobs burned to manual_apply by failed resolves.
+    """
+    import json as _json
+    stats = {"cache_cleared": 0, "reviews_reset": 0, "manual_requeued": 0}
+    with _conn() as con:
+        poisoned = {r[0] for r in con.execute(
+            "SELECT id FROM applications WHERE apply_url LIKE '%linkedin.com%'"
+        ).fetchall()}
+        # same resolved URL for 2+ different companies = contamination
+        dup_urls = [r[0] for r in con.execute(
+            """SELECT a.apply_url FROM applications a
+               JOIN scored_jobs s ON a.job_id = s.job_id
+               WHERE a.apply_url IS NOT NULL AND a.apply_url != ''
+               GROUP BY a.apply_url
+               HAVING COUNT(DISTINCT s.company) > 1""").fetchall()]
+        if dup_urls:
+            marks = ",".join("?" * len(dup_urls))
+            poisoned |= {r[0] for r in con.execute(
+                f"SELECT id FROM applications WHERE apply_url IN ({marks})",
+                dup_urls).fetchall()}
+        # reviews that filled nothing are bogus regardless of URL
+        empty_reviews = set()
+        for aid, raw in con.execute(
+                "SELECT id, autofill_answers FROM applications "
+                "WHERE status='filled_review'").fetchall():
+            try:
+                data = _json.loads(raw) if raw else {}
+            except Exception:
+                data = {}
+            if not any(k != "_unanswered" for k in data):
+                empty_reviews.add(aid)
+
+        reset_ids = poisoned | empty_reviews
+        if reset_ids:
+            marks = ",".join("?" * len(reset_ids))
+            ids = list(reset_ids)
+            cur = con.execute(
+                f"""UPDATE applications SET status='ready',
+                       autofill_answers=NULL, screenshot_path=NULL
+                    WHERE id IN ({marks}) AND status='filled_review'""",
+                ids)
+            stats["reviews_reset"] = cur.rowcount
+            cur = con.execute(
+                f"""UPDATE applications SET apply_url=NULL, apply_platform=NULL,
+                       resolved_at=NULL, resolve_attempts=0
+                    WHERE id IN ({marks}) AND apply_url IS NOT NULL""",
+                ids)
+            stats["cache_cleared"] = cur.rowcount
+        cur = con.execute(
+            """UPDATE applications SET resolve_attempts=0,
+                   status=CASE WHEN resume_filename IS NOT NULL
+                                    AND resume_filename != ''
+                               THEN 'ready' ELSE 'queued' END
+               WHERE status='manual_apply' AND resolve_attempts > 0
+                 AND job_id IN (SELECT job_id FROM scored_jobs
+                                WHERE url LIKE '%linkedin.com%')""")
+        stats["manual_requeued"] = cur.rowcount
+        con.commit()
+    return stats
+
+
+def bump_resolve_attempt(app_id: int) -> int:
+    """Increment LinkedIn resolution failure counter; return new count."""
+    with _conn() as con:
+        con.execute(
+            "UPDATE applications SET resolve_attempts=resolve_attempts+1 WHERE id=?",
+            (app_id,),
+        )
+        row = con.execute(
+            "SELECT resolve_attempts FROM applications WHERE id=?", (app_id,)
+        ).fetchone()
+        con.commit()
+    return row[0] if row else 0
+
+
+def set_manual_order(app_ids: list[int]):
+    """Persist the user's drag-and-drop queue order: rank = list position.
+    Rows not in the list keep (or lack) their previous rank and sort after."""
+    with _conn() as con:
+        for rank, app_id in enumerate(app_ids, start=1):
+            con.execute("UPDATE applications SET manual_rank=? WHERE id=?",
+                        (rank, app_id))
+        con.commit()
+
+
+# statuses a "Clear queue" sweep may touch — in-flight tailoring/filling rows
+# are left alone (the worker owns them until it finishes or is stopped)
+CLEARABLE_STATUSES = ("queued", "ready", "needs_rewrite", "manual_apply",
+                      "fill_failed", "filled_review", "captcha_parked",
+                      "needs_attention")
+
+
+def clear_queue(reason: str = "queue cleared") -> int:
+    """Bulk-skip every waiting job in the queue. Recoverable: rows keep their
+    data and can be requeued from the History tab. Returns rows cleared."""
+    marks = ",".join("?" * len(CLEARABLE_STATUSES))
+    with _conn() as con:
+        cur = con.execute(
+            f"""UPDATE applications SET status='skipped', skip_reason=?
+                WHERE status IN ({marks})""",
+            (reason, *CLEARABLE_STATUSES),
+        )
+        con.commit()
+        return cur.rowcount
 
 
 def skip_application(app_id: int, reason: str = ""):
@@ -445,10 +833,12 @@ def set_outcome(app_id: int, outcome: str, source: str = "manual"):
 
 
 def set_job_description(job_id: str, description: str):
-    """Persist a (trimmed) JD onto a scored job — used to enrich LinkedIn rows."""
+    """Persist a (trimmed) JD onto a scored job — used to enrich LinkedIn rows.
+    6000 chars keeps responsibilities AND qualifications (1500 used to cut the
+    JD off inside the 'about the company' intro)."""
     with _conn() as con:
         con.execute("UPDATE scored_jobs SET description=? WHERE job_id=?",
-                    ((description or "")[:1500], job_id))
+                    ((description or "")[:6000], job_id))
         con.commit()
 
 
@@ -464,7 +854,8 @@ def get_application(app_id: int) -> dict | None:
                       app.resume_filename, app.resume_link, app.ats_coverage_score,
                       app.keyword_gaps, sj.title, sj.company, sj.url,
                       sj.description, sj.location, sj.source,
-                      app.autofill_answers, app.screenshot_path, sj.ats_platform
+                      app.autofill_answers, app.screenshot_path, sj.ats_platform,
+                      app.apply_url, app.apply_platform, app.resolve_attempts
                FROM applications app
                JOIN scored_jobs sj ON app.job_id = sj.job_id
                WHERE app.id=?""",
@@ -475,7 +866,8 @@ def get_application(app_id: int) -> dict | None:
     cols = ["app_id", "job_id", "status", "base_resume", "resume_filename",
             "resume_link", "ats_coverage_score", "keyword_gaps", "title",
             "company", "url", "description", "location", "source",
-            "autofill_answers", "screenshot_path", "ats_platform"]
+            "autofill_answers", "screenshot_path", "ats_platform",
+            "apply_url", "apply_platform", "resolve_attempts"]
     return dict(zip(cols, row))
 
 
@@ -530,11 +922,22 @@ def set_fill_result(app_id: int, screenshot_path: str, answers_json: str):
         con.commit()
 
 
+def update_autofill_answers(app_id: int, answers_json: str):
+    """User-edited answers from the tracker (pre-submit overrides)."""
+    with _conn() as con:
+        con.execute(
+            "UPDATE applications SET autofill_answers=? WHERE id=?",
+            (answers_json, app_id),
+        )
+        con.commit()
+
+
 def mark_submitted(app_id: int):
     with _conn() as con:
         con.execute(
             """UPDATE applications SET status='submitted',
-                 applied_at=COALESCE(applied_at, ?), submit_at=? WHERE id=?""",
+                 applied_at=COALESCE(applied_at, ?), submit_at=?,
+                 submit_started_at=NULL WHERE id=?""",
             (_now(), _now(), app_id),
         )
         con.execute(
@@ -553,6 +956,68 @@ def mark_fill_failed(app_id: int, err: str):
             ((err or "")[:500], app_id),
         )
         con.commit()
+
+
+def mark_needs_attention(app_id: int, errors_json: str,
+                         screenshot: str | None = None,
+                         error: str = ""):
+    """Park for human fix: validation failed or replay could not place answers."""
+    with _conn() as con:
+        con.execute(
+            """UPDATE applications SET status='needs_attention',
+                 validation_errors=?,
+                 autofill_error=?,
+                 screenshot_path=COALESCE(?, screenshot_path),
+                 submit_started_at=NULL
+               WHERE id=?""",
+            (errors_json, (error or "")[:500] or None, screenshot, app_id),
+        )
+        con.commit()
+
+
+def set_submit_started(app_id: int):
+    with _conn() as con:
+        con.execute(
+            """UPDATE applications SET status='submitting',
+                 submit_started_at=? WHERE id=?""",
+            (_now(), app_id),
+        )
+        con.commit()
+
+
+def clear_submit_started(app_id: int):
+    with _conn() as con:
+        con.execute(
+            "UPDATE applications SET submit_started_at=NULL WHERE id=?",
+            (app_id,),
+        )
+        con.commit()
+
+
+def mark_filled_review_after_attention(app_id: int, answers_json: str):
+    """User fixed parked/validation issues — back to review gate."""
+    with _conn() as con:
+        con.execute(
+            """UPDATE applications SET status='filled_review',
+                 validation_errors=NULL, autofill_error=NULL,
+                 autofill_answers=?, submit_started_at=NULL
+               WHERE id=?""",
+            (answers_json, app_id),
+        )
+        con.commit()
+
+
+def queue_position(app_id: int, statuses: tuple) -> tuple[int | None, int]:
+    """Return (1-based position, total) for an app in the live queue order."""
+    from queue_order import DEFAULT_SORT, SORT_STATE_KEY, sort_queue
+    rows = get_queue(statuses, light=True)
+    mode = get_state(SORT_STATE_KEY, DEFAULT_SORT) or DEFAULT_SORT
+    ordered = sort_queue(rows, mode)
+    total = len(ordered)
+    for i, r in enumerate(ordered, start=1):
+        if r.get("app_id") == app_id:
+            return i, total
+    return None, total
 
 
 def mark_captcha_parked(app_id: int, screenshot_path: str | None = None):
