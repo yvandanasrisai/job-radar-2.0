@@ -1,5 +1,3 @@
-import re
-
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import inch
 from reportlab.lib.styles import ParagraphStyle
@@ -8,6 +6,11 @@ from reportlab.platypus import (
     SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable
 )
 from reportlab.lib.colors import HexColor
+
+try:
+    from resume_optimizer.textclean import prose as _prose, sanitize as _sanitize
+except ImportError:  # running via make_pdf.py (sys.path = this dir)
+    from textclean import prose as _prose, sanitize as _sanitize
 
 # Colors matched to vandana Data Scientist.pdf
 NAVY  = HexColor("#152645")   # name + section headers + divider lines
@@ -46,19 +49,6 @@ def _styles(scale: float = 1.0):
         "bold_l":  ParagraphStyle("bold_l",  fontSize=8*z, fontName="Helvetica-Bold", textColor=BLACK, leading=10.5*z),
         "date_r":  ParagraphStyle("date_r",  fontSize=8*z, fontName="Helvetica",      textColor=GREY,  leading=10.5*z, alignment=TA_RIGHT),
     }
-
-
-def _prose(t: str) -> str:
-    """Sentence content: em/en-dash asides read as AI-generated — swap for a
-    comma (RESUME_RULES.md 'No Special Dash Rule'). Dates never pass through
-    here, so their en dash is untouched."""
-    t = re.sub(r"\s*[—–]\s*", ", ", t or "")
-    return re.sub(r"\s{2,}", " ", t).strip()
-
-
-def _title_text(t: str) -> str:
-    """Names/titles: a dash separator is fine, but render it as a plain hyphen."""
-    return re.sub(r"\s*[—–]\s*", " - ", t or "").strip()
 
 
 def _top_rule(story):
@@ -104,7 +94,8 @@ def _build(data: dict, output_path: str, scale: float) -> int:
 
     # ── HEADER ──────────────────────────────────────────────────────────────
     story.append(Paragraph(NAME, s["name"]))
-    story.append(Paragraph(data.get("title", ""), s["tagline"]))
+    tagline = data.get("headline") or data.get("title", "")
+    story.append(Paragraph(_sanitize(tagline), s["tagline"]))
     story.append(Paragraph(CONTACT, s["contact"]))
     _top_rule(story)
 
@@ -117,15 +108,20 @@ def _build(data: dict, output_path: str, scale: float) -> int:
     story.append(Paragraph("TECHNICAL SKILLS", s["hdr"]))
     _section_rule(story)
     for grp in data.get("skills", []):
-        story.append(Paragraph(f"<b>{grp['category']}:</b> {grp['items']}", s["body"]))
+        cat = _sanitize(grp.get("category", ""))
+        items = _sanitize(grp.get("items", ""))
+        story.append(Paragraph(f"<b>{cat}:</b> {items}", s["body"]))
 
     # ── PROFESSIONAL EXPERIENCE ───────────────────────────────────────────────
     story.append(Paragraph("PROFESSIONAL EXPERIENCE", s["hdr"]))
     _section_rule(story)
     for exp in data.get("experience", []):
+        title = _sanitize(exp.get("title", ""))
+        company = _sanitize(exp.get("company", ""))
+        dates = _sanitize(exp.get("dates", ""))
         story.append(_two_col(
-            Paragraph(f"<b>{exp['title']}</b>  |  {exp['company']}", s["bold_l"]),
-            Paragraph(exp.get("dates", ""), s["date_r"]),
+            Paragraph(f"<b>{title}</b>  |  {company}", s["bold_l"]),
+            Paragraph(dates, s["date_r"]),
         ))
         for b in exp.get("bullets", []):
             story.append(Paragraph(f"• {_prose(b)}", s["bullet"]))
@@ -135,13 +131,13 @@ def _build(data: dict, output_path: str, scale: float) -> int:
     story.append(Paragraph("KEY PROJECTS", s["hdr"]))
     _section_rule(story)
     for proj in data.get("projects", []):
-        tech  = proj.get("tech", "")
+        tech  = _sanitize(proj.get("tech", ""))
         url   = proj.get("url", "")
-        name  = _title_text(proj["name"])
+        name  = _sanitize(proj.get("name", ""))
         label = f"<b>{name}</b>   <i>({tech})</i>" if tech else f"<b>{name}</b>"
         if url:
             href = url if url.startswith(("http://", "https://")) else f"https://{url}"
-            url_link = f'<a href="{href}" color="{_LINK_COLOR}">{url}</a>'
+            url_link = f'<a href="{href}" color="{_LINK_COLOR}">{_sanitize(url)}</a>'
             story.append(_two_col(
                 Paragraph(label, s["body"]),
                 Paragraph(url_link, s["date_r"]),
@@ -164,16 +160,16 @@ def _build(data: dict, output_path: str, scale: float) -> int:
     _section_rule(story)
     for edu in data.get("education", []):
         story.append(_two_col(
-            Paragraph(f"<b>{edu.get('degree', '')}</b>", s["bold_l"]),
-            Paragraph(edu.get("dates", ""), s["date_r"]),
+            Paragraph(f"<b>{_sanitize(edu.get('degree', ''))}</b>", s["bold_l"]),
+            Paragraph(_sanitize(edu.get("dates", "")), s["date_r"]),
         ))
-        story.append(Paragraph(edu.get("school", ""), s["body"]))
+        story.append(Paragraph(_sanitize(edu.get("school", "")), s["body"]))
 
     # ── CERTIFICATIONS (appended to education block) ──────────────────────────
     if data.get("certifications"):
         story.append(Spacer(1, 3))
         story.append(Paragraph(
-            f"<b>Certifications:</b> {data['certifications']}", s["body"]
+            f"<b>Certifications:</b> {_sanitize(data['certifications'])}", s["body"]
         ))
 
     doc.build(story)

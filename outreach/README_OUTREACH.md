@@ -1,113 +1,92 @@
-# Job Radar — Outreach & Referral System
+# Job Radar — Outreach & Referral System (v2)
 
-Turn "I applied to **X company** for **Y role**" into a small, targeted set of
-personalized messages to the right **recruiters** (cold email) and **UTD
-alumni / Dallas-local employees** (referral asks) — with a **review step** before
-anything sends.
+Turn "people at **X company**" into a small, targeted set of **personalized** emails —
+warm interest to recruiters, direct referral asks to hiring managers, and short
+call-me notes to alumni — as **Gmail drafts you review before sending**.
 
-## What's built
+## How it works — agent + deterministic Python (no metered API)
+
+The judgment work (research a verifiable detail, confirm the person still works there,
+write + self-critique the message) is done by a **Claude Code agent** on the
+subscription using built-in web search — **no pay-per-token API**. Deterministic Python
+does everything mechanical. They hand off through JSON files, exactly like
+`resume_optimizer/RESUME_RULES.md` → `tailor.py finalize`.
+
+```
+Python  verify (email, dedup, layer)        → work_order.json
+Agent   research + draft + self-critique     → drafts_out.json   (follows DRAFTING_PLAYBOOK.md)
+Python  critic gate → Gmail drafts, tracking, review sheet, send cadence
+```
+
+Run it via the **`/outreach`** skill, or the CLI below.
+
+## The three layers
+
+| Layer | Who | Message | Length |
+|---|---|---|---|
+| **L1** | Recruiters / TA | warm interest in the company + one verifiable reason; soft close | 80–100 w |
+| **L2** | Hiring / senior managers | direct referral/opening ask, names the team, easy yes/no | 60–80 w |
+| **L3** | Alumni | short + warm; curiosity about their path → soft ask for a **brief call**; subject names the **shared school only** | 50–70 w |
+
+Volume: **~10–15 per company, alumni-first** → senior/hiring managers → recruiters.
+Every draft must cite a **real, verifiable** detail found via web search, and the
+contact must **still work there now** — otherwise it's flagged for manual review, never
+sent as a generic draft. Full rules: **`DRAFTING_PLAYBOOK.md`**.
+
+## Files
 
 ```
 outreach/
-  outreach_db.py     contacts + outreach_log tables in jobs.db, dedup, status
-  classify.py        title -> recruiter | employee, seniority ranking
-  resume_content.py  picks best resume txt + extracts role-relevant highlights
-  templates.py       formal email + LinkedIn messages (no attachment)
-  email_sender.py    Gmail SMTP send (plain text, no attachment)
-  review.py          writes outreach_review.xlsx (editable) + outreach_queue.html
-  outreach.py        orchestrator / CLI
-  apollo_api.py      OPTIONAL Apollo REST fast-path (needs APOLLO_API_KEY)
-  _test_outreach_smtp.py   one-shot SMTP self-test
+  outreach.py         CLI: plan | contact | ingest | followups | replies | stats | qa
+  DRAFTING_PLAYBOOK.md the agent contract (layer specs, gates, rubric, output schema)
+  verify.py           #3 pre-draft verification (email, dedup, layer routing)
+  critic.py           #2 deterministic critic gate (word count, AI-tells, subject, detail)
+  cadence.py          #5 staggered send-schedule recommendation
+  followups.py        #6 5-business-day silence detection
+  replies.py          #6 IMAP reply detection
+  stats.py            #6 reply correlation by layer + personalization type
+  review.py           writes outreach_review.xlsx (+ html) with the detail visible
+  outreach_db.py      contacts + outreach_log (v2 columns) in jobs.db
+  gmail_draft.py      Gmail DRAFT push via IMAP APPEND (CRLF-safe — see below)
+  email_sender.py     Gmail SMTP send (used only if you send from Python)
+  classify.py         title → layer routing + seniority
+  apollo_api.py       optional Apollo people-search (discovery only)
+  templates.py        LEGACY — retained ONLY for the yc/ founder flow; not used by v2
+  resume_content.py   LEGACY — retained ONLY for the yc/ flow; not used by v2
 ```
 
-Sends from **vandanasrisaiyedla@gmail.com** (app password in `C:\JobRadar\.env`).
+## CLI
 
-## Messaging rules
-- Formal, structured cold outreach (not "please look at my application").
-- A paragraph of **role-relevant, quantified work** pulled from your resumes.
-- **No resume attached** (deliverability) — every message offers to share it on request.
-- **One channel per person**: email if we have a verified address, else LinkedIn.
-
----
-
-## Daily usage
-
-### 1. Discover people (interactive, in a Claude session with Chrome)
-Tell Claude: **"Outreach for {Company}, role {Role}."** Claude will, in your
-logged-in Chrome (Claude-in-Chrome extension):
-- **Apollo** → up to ~6 USA recruiters for that role (senior first); reveal emails
-  for the top few (free credits, recruiters first).
-- **LinkedIn** → up to ~5 **UT Dallas alumni** at the company; if none, **Dallas-local**
-  employees.
-Claude saves them to `outreach/people.json`.
-
-### 2. Build the review queue
 ```
-python outreach/outreach.py "Company" "Role" --people outreach/people.json
+# Batch
+python outreach/outreach.py plan "<Company>" "<Role>" --people people.json
+#   → work_order.json ; agent drafts per DRAFTING_PLAYBOOK.md → drafts_out.json
+python outreach/outreach.py ingest outreach/drafts_out.json
+#   → Gmail drafts + tracking + review sheet + suggested send cadence
+
+# One person (#1)
+python outreach/outreach.py contact "<Name>" "<Company>" [--role R --title T --email E --linkedin URL --alum --school S]
+
+# Follow-ups after 5 business days of silence
+python outreach/outreach.py replies      # mark anyone who replied first
+python outreach/outreach.py followups     # work order of due contacts → agent → ingest
+
+# Feedback + QA
+python outreach/outreach.py stats         # reply rate by layer + detail type
+python outreach/outreach.py qa personas.json   # 5 sample drafts to grade, NO real contacts (#7)
 ```
-Opens `outreach_queue.html` (preview) and writes `outreach_review.xlsx` (editable).
 
-### 3. Review & approve
-In **outreach_review.xlsx**: edit any **Subject/Message**, then set the **Action**
-column to `send` or `skip` (blank = held back). Save.
+Drafts are created in **Gmail Drafts only — never auto-sent**. Review
+`outreach_review.xlsx` (each row shows the personalization detail) and send in the
+suggested waves.
 
-### 4. Send
-```
-python outreach/outreach.py --send "Company" "Role"
-```
-- Email rows with Action=`send` → sent via Gmail.
-- LinkedIn rows with Action=`send` → marked **approved** and listed; Claude then
-  opens each profile in Chrome, pre-fills the note, and **you click Send**
-  (capped at LINKEDIN_DAILY_CAP/day).
+## The truncation fix (why drafts used to clip)
 
-Re-running for the same company+role automatically **skips people already contacted**.
+`gmail_draft.py` now serializes messages with **CRLF** line endings (`_rfc822_bytes`,
+SMTP policy). Python's default `msg.as_bytes()` emits bare `\n`; Gmail's IMAP APPEND
+then mis-parses the base64 body and truncated drafts mid-sentence. Do not revert to a
+bare `as_bytes()` here. Bodies are plain, unwrapped paragraphs — no manual line-wrap.
 
----
-
-## people.json schema
-```json
-[
-  {"full_name": "Jordan Mills", "title": "Senior Technical Recruiter",
-   "email": "jordan@company.com", "linkedin_url": "",
-   "is_utd_alum": false, "office_city": "", "source": "apollo"},
-  {"full_name": "Priya Nair", "title": "Data Scientist",
-   "email": "", "linkedin_url": "https://linkedin.com/in/priyanair",
-   "is_utd_alum": true, "office_city": "Dallas, TX", "source": "linkedin"}
-]
-```
-`kind` is derived automatically: recruiter (by title) → `recruiter`; else
-`is_utd_alum` → `alum`; else → `local`.
-
----
-
-## Connecting the three tools
-
-| Tool | How it connects | Notes |
-|---|---|---|
-| **Gmail** (send) | `smtplib` + app password in `.env` | No setup beyond the app password. Verify with `_test_outreach_smtp.py`. |
-| **Apollo** (find people/emails) | **Browser-driven** via Claude-in-Chrome (recommended). Optional REST via `APOLLO_API_KEY`. | Free tier email credits are limited → recruiters get reveal priority. |
-| **LinkedIn** (alumni + DMs) | **Semi-auto** via Claude-in-Chrome; **you approve each send**. | No official API; keep volume ≲10/day to protect the account. |
-
-**Requirement:** the **Claude-in-Chrome browser extension** must be installed and
-connected, and you must be **logged into Apollo and LinkedIn** in that browser.
-This is why discovery/LinkedIn sending is an interactive session, not a cron job.
-
----
-
-## Apollo search recipe (what Claude runs)
-- People search → **Company = {company}**, **Title** any of: Recruiter, Technical
-  Recruiter, Senior Recruiter, Talent Acquisition, Recruiting Manager, University
-  Recruiter, Sourcer, Head of Talent → **Location = United States**.
-- Sort by seniority; "Access email" on the top 3–6 only (save credits).
-
-## LinkedIn referral recipe (what Claude runs)
-- Company page → **People** → filter **School = The University of Texas at Dallas**
-  → collect up to 5 (prefer same team/role).
-- If no alumni → filter **Locations = Dallas/Plano/Fort Worth** → up to 5 employees
-  on or near the target team.
-
-## Safety / notes
-- App password + Apollo key live only in `.env` (never committed). Rotate the
-  Gmail app password periodically.
-- Emails are plain text, no attachment — best for cold-email deliverability.
-- Dedup prevents contacting the same person twice for the same role+channel.
+## Config (`.env`)
+`OUTREACH_EMAIL`, `OUTREACH_EMAIL_PASSWORD` (Gmail app password), optional `APOLLO_API_KEY`.
+IMAP must be ON for the account (Gmail → Settings → Forwarding and POP/IMAP → Enable IMAP).

@@ -141,8 +141,25 @@ AUTO_SUBMIT = {
 }
 DAILY_APPLY_CAP      = int(os.getenv("DAILY_APPLY_CAP", "25"))
 AUTOFILL_KILL_SWITCH = _env_bool("AUTOFILL_KILL_SWITCH")
-REVIEW_BATCH_MIN     = int(os.getenv("REVIEW_BATCH_MIN", "20"))
+REVIEW_BATCH_MIN     = int(os.getenv("REVIEW_BATCH_MIN", "10"))
+# FULL AUTO MODE: fill → validate → reviewer → SUBMIT with no human approval,
+# only for apps whose reviewer report is clean. OFF by default; the runtime
+# toggle lives in app_state key 'full_auto_submit' (tracker switch). The env
+# only seeds the default — the tracker toggle wins.
+FULL_AUTO_SUBMIT_DEFAULT = _env_bool("FULL_AUTO_SUBMIT")
+RESOLVE_MAX_ATTEMPTS = int(os.getenv("RESOLVE_MAX_ATTEMPTS", "3"))
+OTP_POLL_TIMEOUT_SEC = int(os.getenv("OTP_POLL_TIMEOUT_SEC", "90"))
+OTP_POLL_INTERVAL_SEC = int(os.getenv("OTP_POLL_INTERVAL_SEC", "5"))
 SHOTS_DIR            = r"C:\JobRadar\applications\shots"
+
+APPLY_EMAIL    = os.getenv("APPLY_EMAIL", MY_EMAIL)
+# Prefer APPLY_PASSWORD; fall back to WORKDAY_PASSWORD then LINKEDIN_PASSWORD
+# so portal sign-in works even when only one password is configured.
+APPLY_PASSWORD = (
+    os.getenv("APPLY_PASSWORD", "")
+    or os.getenv("WORKDAY_PASSWORD", "")
+    or os.getenv("LINKEDIN_PASSWORD", "")
+)
 
 # LinkedIn member session (guest pages no longer expose external apply URLs)
 LINKEDIN_EMAIL    = os.getenv("LINKEDIN_EMAIL", "")

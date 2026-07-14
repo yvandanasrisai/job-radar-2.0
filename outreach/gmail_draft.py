@@ -8,11 +8,18 @@ you open Gmail, review, and hit Send yourself.
 HARD RULE: plain text, NO attachment. There is no attachment parameter here, so
 an attachment is impossible by construction.
 
+CRLF RULE: messages are serialized with the SMTP policy (`_rfc822_bytes`) so every
+line ends in CRLF. Gmail's IMAP APPEND parser expects RFC-822 CRLF; a message built
+with Python's default `msg.as_bytes()` uses bare LF, which Gmail mis-parses and
+CLIPS mid-message — that was the "draft truncated mid-sentence" bug. Do not switch
+back to a bare `msg.as_bytes()` here.
+
 Setup (one-time): IMAP must be ON for the account
   Gmail → Settings → Forwarding and POP/IMAP → Enable IMAP.
 """
 import imaplib
 import time
+from email import policy as email_policy
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from datetime import datetime, timezone
@@ -22,6 +29,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from config import OUTREACH_EMAIL, OUTREACH_EMAIL_PASSWORD, MY_NAME, ERROR_LOG
 
 DRAFTS_FOLDER = "[Gmail]/Drafts"
+
+
+def _rfc822_bytes(msg) -> bytes:
+    """Serialize a message with CRLF line endings (RFC 822 / IMAP-safe).
+
+    Python's default `msg.as_bytes()` uses bare LF; Gmail's IMAP APPEND then
+    mis-parses the base64 body and truncates the draft. The SMTP policy forces
+    CRLF everywhere, which Gmail parses correctly. Plain-text unwrapped
+    paragraphs are preserved — the body text is never re-wrapped."""
+    return msg.as_bytes(policy=email_policy.SMTP)
 
 
 def _log_err(msg: str):
@@ -53,7 +70,7 @@ def create_draft(to_addr: str, subject: str, body: str) -> tuple[bool, str]:
             status, _ = mail.append(
                 DRAFTS_FOLDER, "\\Draft",
                 imaplib.Time2Internaldate(time.time()),
-                msg.as_bytes(),
+                _rfc822_bytes(msg),
             )
         finally:
             try:
@@ -105,7 +122,7 @@ def create_drafts(items: list) -> list:
                 status, _ = mail.append(
                     DRAFTS_FOLDER, "\\Draft",
                     imaplib.Time2Internaldate(time.time()),
-                    msg.as_bytes(),
+                    _rfc822_bytes(msg),
                 )
                 results.append((True, "draft created") if status == "OK"
                                else (False, f"APPEND returned {status}"))

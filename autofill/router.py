@@ -5,10 +5,16 @@
 company ATS destination (guest page applyUrl); Easy Apply stays 'linkedin'.
 """
 import html
+import logging
 import re
-from urllib.parse import unquote, urlparse
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
+
+from config import ERROR_LOG
+
+_log = logging.getLogger("autofill.router")
 
 _HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -25,7 +31,10 @@ _HOST_MAP = [
     ("ashbyhq.com", "ashby"),
     ("myworkdayjobs.com", "workday"),
     ("myworkdaysite.com", "workday"),
-    ("indeed.com", "indeed"),
+    ("oraclecloud.com", "other"),
+    ("amazon.jobs", "other"),
+    ("successfactors.com", "other"),
+    ("successfactors.eu", "other"),
     ("linkedin.com", "linkedin"),
 ]
 
@@ -104,8 +113,52 @@ def sniff_platform(url: str) -> str:
     return "other"
 
 
+def _normalize_apply_url(url: str) -> str:
+    """Unwrap tracker redirects (Recruitics → Meta careers, etc.)."""
+    try:
+        q = parse_qs(urlparse(url).query)
+        for key in ("rx_url", "url", "redirect", "destination"):
+            if key in q and q[key]:
+                cand = unquote(q[key][0])
+                if cand.startswith("http"):
+                    return cand
+    except Exception:
+        pass
+    return url
+
+
+def warm_linkedin_cache(linkedin_urls: list[str]) -> dict[str, tuple[str, str]]:
+    """Batch-resolve LinkedIn URLs in one logged-in session.
+
+    Returns {linkedin_url: (final_url, platform_key)} including linkedin_closed.
+    """
+    from autofill.li_session import resolve_linkedin_batch
+    cache: dict[str, tuple[str, str]] = {}
+    unique = list(dict.fromkeys(u for u in linkedin_urls if u))
+    if not unique:
+        return cache
+    batch = resolve_linkedin_batch(unique)
+    for src, (external, easy, hint) in batch.items():
+        if hint == "closed":
+            cache[src] = (src, "linkedin_closed")
+        elif easy:
+            cache[src] = (src, "linkedin")
+        elif external:
+            final = _normalize_apply_url(external)
+            plat = ats_platform_for(final)
+            if plat == "other":
+                plat = sniff_platform(final)
+            cache[src] = (final, plat)
+        elif hint == "login_failed":
+            cache[src] = (src, "linkedin")
+        else:
+            cache[src] = (src, "linkedin")
+    return cache
+
+
 def resolve_apply_url(url: str | None,
-                      allow_browser: bool = True) -> tuple[str, str]:
+                      allow_browser: bool = True,
+                      li_cache: dict | None = None) -> tuple[str, str]:
     """(final_apply_url, platform). LinkedIn postings re-route to the real ATS
     via the guest page's external apply URL when present, else via a signed-in
     browser click on the Apply button (LinkedIn hid the URL from guest HTML).
@@ -113,17 +166,40 @@ def resolve_apply_url(url: str | None,
     for embedded ATS forms."""
     platform = ats_platform_for(url)
     if platform == "linkedin" and url:
+        if li_cache and url in li_cache:
+            return li_cache[url]
         external = _linkedin_external_apply_url(url)
         if not external and allow_browser:
             try:
                 from autofill.li_session import resolve_external_apply
-                external, _easy = resolve_external_apply(url)
-            except Exception:
+                external, easy, hint = resolve_external_apply(url)
+                if hint == "closed":
+                    return url or "", "linkedin_closed"
+            except Exception as e:
+                _log.warning(
+                    "LinkedIn browser resolution failed for %s: %s",
+                    url, e, exc_info=True)
+                try:
+                    with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                        f.write(f"[{datetime.now(timezone.utc).isoformat()}] "
+                                f"autofill.router: LinkedIn browser resolution "
+                                f"failed for {url}: {e}\n")
+                except Exception:
+                    pass
                 external = None
         if external:
-            url, platform = external, ats_platform_for(external)
+            url = _normalize_apply_url(external)
+            platform = ats_platform_for(url)
+    if url:
+        url = _normalize_apply_url(url)
     if platform == "other" and url:
         platform = sniff_platform(url)
+    # A linkedin.com URL is never a fillable destination — if resolution
+    # bounced back to LinkedIn, report it unresolved so callers retry
+    # instead of caching (and filling/screenshotting) the LinkedIn page.
+    if (url and platform not in ("linkedin", "linkedin_closed")
+            and "linkedin.com" in (urlparse(url).netloc or "").lower()):
+        platform = "linkedin"
     return url or "", platform
 
 

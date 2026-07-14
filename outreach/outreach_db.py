@@ -48,6 +48,7 @@ def init_outreach_db():
                 is_utd_alum  INTEGER DEFAULT 0,
                 office_city  TEXT,
                 source       TEXT,        -- 'apollo' | 'linkedin' | 'mock'
+                school       TEXT,        -- shared school for L3 alumni notes
                 created_at   TIMESTAMP
             )
         """)
@@ -60,13 +61,65 @@ def init_outreach_db():
                 channel     TEXT,         -- 'email' | 'linkedin'
                 subject     TEXT,
                 message     TEXT,
-                status      TEXT,         -- 'draft'|'approved'|'sent'|'replied'|'skipped'
+                status      TEXT,         -- see STATUSES below
                 created_at  TIMESTAMP,
                 sent_at     TIMESTAMP,
+                -- v2 pipeline columns (added by _migrate on existing DBs):
+                layer                   TEXT,      -- 'L1'|'L2'|'L3'
+                personalization_detail  TEXT,      -- the verifiable hook used
+                personalization_type    TEXT,      -- recent_post|company_news|product|funding|shared_background
+                research_source_url     TEXT,      -- where the detail came from
+                note                    TEXT,      -- e.g. manual-review reason
+                date_drafted            TIMESTAMP,
+                follow_up_due_at         TIMESTAMP,
+                replied_at              TIMESTAMP,
                 UNIQUE(contact_id, company, role, channel)
             )
         """)
+        _migrate(con)
         con.commit()
+
+
+# ── additive migration for DBs created before the v2 pipeline ────────────────
+_V2_COLUMNS = {
+    "layer": "TEXT",
+    "personalization_detail": "TEXT",
+    "personalization_type": "TEXT",
+    "research_source_url": "TEXT",
+    "note": "TEXT",
+    "date_drafted": "TIMESTAMP",
+    "follow_up_due_at": "TIMESTAMP",
+    "replied_at": "TIMESTAMP",
+}
+_CONTACT_V2_COLUMNS = {
+    "school": "TEXT",
+}
+
+# Canonical statuses used by the v2 pipeline (legacy values still tolerated):
+#   needs_manual_review  research failed (left company / no verifiable detail)
+#   drafted              Gmail draft created, awaiting your review/send
+#   sent                 email sent
+#   replied              contact replied
+#   follow_up_due        5 business days of silence — ready for a follow-up
+#   skipped              you skipped it
+STATUSES = ("needs_manual_review", "drafted", "sent", "replied",
+            "follow_up_due", "skipped")
+
+
+def _existing_columns(con, table: str) -> set:
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _migrate(con):
+    """Add any missing v2 columns. Safe to run every init (idempotent)."""
+    have = _existing_columns(con, "outreach_log")
+    for col, typ in _V2_COLUMNS.items():
+        if col not in have:
+            con.execute(f"ALTER TABLE outreach_log ADD COLUMN {col} {typ}")
+    have_c = _existing_columns(con, "contacts")
+    for col, typ in _CONTACT_V2_COLUMNS.items():
+        if col not in have_c:
+            con.execute(f"ALTER TABLE contacts ADD COLUMN {col} {typ}")
 
 
 def upsert_contact(c: dict) -> str:
@@ -76,18 +129,19 @@ def upsert_contact(c: dict) -> str:
         con.execute(
             """INSERT INTO contacts
                (contact_id, full_name, first_name, title, company, kind, email,
-                linkedin_url, is_utd_alum, office_city, source, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                linkedin_url, is_utd_alum, office_city, source, school, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(contact_id) DO UPDATE SET
                  title=excluded.title, kind=excluded.kind,
                  email=CASE WHEN excluded.email != '' THEN excluded.email ELSE contacts.email END,
                  linkedin_url=CASE WHEN excluded.linkedin_url != '' THEN excluded.linkedin_url ELSE contacts.linkedin_url END,
                  is_utd_alum=excluded.is_utd_alum, office_city=excluded.office_city,
-                 source=excluded.source""",
+                 source=excluded.source,
+                 school=CASE WHEN excluded.school != '' THEN excluded.school ELSE contacts.school END""",
             (cid, c.get("full_name", ""), c.get("first_name", ""), c.get("title", ""),
              c.get("company", ""), c.get("kind", ""), c.get("email", ""),
              c.get("linkedin_url", ""), int(c.get("is_utd_alum", 0)),
-             c.get("office_city", ""), c.get("source", ""), _now()),
+             c.get("office_city", ""), c.get("source", ""), c.get("school", "") or "", _now()),
         )
         con.commit()
     return cid
@@ -178,32 +232,128 @@ def update_message(log_id: int, subject: str, message: str):
         con.commit()
 
 
+_ROW_COLS = ["id", "contact_id", "company", "role", "channel", "subject", "message",
+             "status", "sent_at", "full_name", "first_name", "title", "kind",
+             "email", "linkedin_url", "is_utd_alum", "layer", "personalization_detail",
+             "personalization_type", "research_source_url", "note", "date_drafted",
+             "follow_up_due_at", "replied_at"]
+_ROW_SELECT = """SELECT l.id, l.contact_id, l.company, l.role, l.channel, l.subject,
+                        l.message, l.status, l.sent_at, c.full_name, c.first_name,
+                        c.title, c.kind, c.email, c.linkedin_url, c.is_utd_alum,
+                        l.layer, l.personalization_detail, l.personalization_type,
+                        l.research_source_url, l.note, l.date_drafted,
+                        l.follow_up_due_at, l.replied_at
+                 FROM outreach_log l JOIN contacts c ON l.contact_id = c.contact_id"""
+
+
 def _rows_by_status(statuses: tuple[str, ...]) -> list[dict]:
     placeholders = ",".join("?" * len(statuses))
     with _conn() as con:
         rows = con.execute(
-            f"""SELECT l.id, l.contact_id, l.company, l.role, l.channel, l.subject,
-                       l.message, l.status, l.sent_at, c.full_name, c.first_name,
-                       c.title, c.kind, c.email, c.linkedin_url, c.is_utd_alum
-                FROM outreach_log l JOIN contacts c ON l.contact_id = c.contact_id
+            f"""{_ROW_SELECT}
                 WHERE l.status IN ({placeholders})
                 ORDER BY l.company, l.channel, c.kind DESC""",
             statuses,
         ).fetchall()
-    cols = ["id", "contact_id", "company", "role", "channel", "subject", "message",
-            "status", "sent_at", "full_name", "first_name", "title", "kind",
-            "email", "linkedin_url", "is_utd_alum"]
-    return [dict(zip(cols, r)) for r in rows]
+    return [dict(zip(_ROW_COLS, r)) for r in rows]
 
 
 def get_pending() -> list[dict]:
-    """Rows awaiting your action: plain drafts + LinkedIn-to-send."""
-    return _rows_by_status(("draft", "li_pending"))
+    """Rows awaiting your action: v2 drafted + follow-ups due + manual review,
+    plus legacy plain drafts / LinkedIn-to-send."""
+    return _rows_by_status(("drafted", "follow_up_due", "needs_manual_review",
+                            "draft", "li_pending"))
 
 
 def get_all_sent() -> list[dict]:
-    """History: Gmail drafts created, sent, skipped, approved."""
-    return _rows_by_status(("draft_created", "sent", "skipped", "approved"))
+    """History: sent / replied / skipped, plus legacy draft_created / approved."""
+    return _rows_by_status(("sent", "replied", "skipped",
+                            "draft_created", "approved"))
+
+
+# ── v2 pipeline write/read helpers ───────────────────────────────────────────
+def record_pipeline_row(contact_id: str, company: str, role: str, layer: str,
+                        subject: str, message: str, status: str,
+                        personalization_detail: str = "", personalization_type: str = "",
+                        research_source_url: str = "", note: str = "",
+                        channel: str = "email") -> int:
+    """Insert/replace a v2 outreach_log row. Sets date_drafted when a Gmail draft
+    was created. Returns the row id. Dedup key stays (contact_id, company, role,
+    channel)."""
+    drafted_at = _now() if status == "drafted" else None
+    with _conn() as con:
+        con.execute(
+            """INSERT INTO outreach_log
+                 (contact_id, company, role, channel, subject, message, status,
+                  layer, personalization_detail, personalization_type,
+                  research_source_url, note, created_at, date_drafted)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(contact_id, company, role, channel) DO UPDATE SET
+                 subject=excluded.subject, message=excluded.message,
+                 status=excluded.status, layer=excluded.layer,
+                 personalization_detail=excluded.personalization_detail,
+                 personalization_type=excluded.personalization_type,
+                 research_source_url=excluded.research_source_url,
+                 note=excluded.note,
+                 date_drafted=COALESCE(excluded.date_drafted, outreach_log.date_drafted)""",
+            (contact_id, company, role, channel, subject, message, status, layer,
+             personalization_detail, personalization_type, research_source_url,
+             note, _now(), drafted_at),
+        )
+        row = con.execute(
+            "SELECT id FROM outreach_log WHERE contact_id=? AND company=? AND role=? AND channel=?",
+            (contact_id, company, role, channel)).fetchone()
+        con.commit()
+    return row[0] if row else -1
+
+
+def set_replied(log_id: int, when: str | None = None):
+    with _conn() as con:
+        con.execute("UPDATE outreach_log SET status='replied', replied_at=? WHERE id=?",
+                    (when or _now(), log_id))
+        con.commit()
+
+
+def set_followup_due(log_id: int, due_at: str | None = None):
+    with _conn() as con:
+        con.execute(
+            "UPDATE outreach_log SET status='follow_up_due', follow_up_due_at=? WHERE id=?",
+            (due_at or _now(), log_id))
+        con.commit()
+
+
+def followup_scan_rows() -> list[dict]:
+    """Rows eligible for a follow-up check: drafted or sent, not yet replied,
+    not already marked follow_up_due."""
+    with _conn() as con:
+        rows = con.execute(
+            f"""{_ROW_SELECT}
+                WHERE l.status IN ('drafted','sent')
+                  AND l.replied_at IS NULL""",
+        ).fetchall()
+    return [dict(zip(_ROW_COLS, r)) for r in rows]
+
+
+def reply_feedback_rows() -> list[dict]:
+    """Every v2 row that reached at least 'drafted', for reply-correlation stats."""
+    with _conn() as con:
+        rows = con.execute(
+            f"""{_ROW_SELECT}
+                WHERE l.layer IS NOT NULL
+                  AND l.status IN ('drafted','sent','replied','follow_up_due','skipped')""",
+        ).fetchall()
+    return [dict(zip(_ROW_COLS, r)) for r in rows]
+
+
+def open_email_rows() -> list[dict]:
+    """Sent/drafted email rows with an address, for reply matching by sender."""
+    with _conn() as con:
+        rows = con.execute(
+            f"""{_ROW_SELECT}
+                WHERE l.channel='email' AND c.email != ''
+                  AND l.status IN ('drafted','sent') AND l.replied_at IS NULL""",
+        ).fetchall()
+    return [dict(zip(_ROW_COLS, r)) for r in rows]
 
 
 def linkedin_sent_for_company(company: str) -> int:

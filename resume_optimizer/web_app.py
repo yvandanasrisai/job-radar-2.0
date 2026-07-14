@@ -18,6 +18,7 @@ load_dotenv(dotenv_path=r"C:\JobRadar\.env")
 from classifier import classify_jd, RESUME_MAP, WARN_PLACEHOLDER
 from rewriter import rewrite_resume
 from pdf_writer import write_pdf
+from docx_writer import write_docx
 
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -47,6 +48,8 @@ textarea:focus{border-color:#2d4a8a}
 .btn.green:active{background:#219a52}
 .result{border-left:4px solid #27ae60}
 .error-card{border-left:4px solid #e74c3c}
+.warn-box{background:#fffbea;border-left:4px solid #e0a800;border-radius:6px;padding:8px 10px;margin:8px 0}
+.warn-item{font-size:12px;color:#7a5c00;margin-bottom:3px}
 .badge{display:inline-block;background:#e8f0fe;color:#2d4a8a;padding:3px 10px;border-radius:10px;font-size:11px;font-weight:700;margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px}
 p{font-size:14px;color:#444;line-height:1.5;margin-bottom:6px}
 .timer{font-size:12px;color:#888}
@@ -63,8 +66,17 @@ p{font-size:14px;color:#444;line-height:1.5;margin-bottom:6px}
   {% endif %}
   {% if result.missing %}<p><b>Keywords worked in:</b> {{ result.missing | join(', ') }}</p>{% endif %}
   {% for rf in result.red_flags %}<p>🚩 {{ rf }}</p>{% endfor %}
+  {% if result.warnings %}
+  <div class="warn-box">
+    <p><b>⚠ Quality checks flagged:</b></p>
+    {% for w in result.warnings %}<p class="warn-item">• {{ w }}</p>{% endfor %}
+  </div>
+  {% endif %}
   <p class="timer">Generated in {{ result.elapsed }}s</p>
-  <a class="btn green" href="/download/{{ result.filename }}">Download PDF Resume</a>
+  <a class="btn green" href="/download/{{ result.pdf_filename }}">Download PDF Resume</a>
+  {% if result.docx_filename %}
+  <a class="btn" href="/download/{{ result.docx_filename }}">Download Word (.docx)</a>
+  {% endif %}
 </div>
 {% endif %}
 
@@ -113,18 +125,26 @@ def index():
                 data, audit = rewrite_resume(jd, resume_text, company=company,
                                              return_audit=True)
 
-                slug     = (company or category).replace(" ", "_").lower()[:30]
-                filename = f"tailored_{slug}_{int(time.time())}.pdf"
-                write_pdf(data, str(OUTPUT_DIR / filename))
+                slug         = (company or category).replace(" ", "_").lower()[:30]
+                stem         = f"tailored_{slug}_{int(time.time())}"
+                pdf_filename  = f"{stem}.pdf"
+                docx_filename = f"{stem}.docx"
+                write_pdf(data, str(OUTPUT_DIR / pdf_filename))
+                try:
+                    write_docx(data, str(OUTPUT_DIR / docx_filename))
+                except Exception:
+                    docx_filename = None   # DOCX is best-effort; PDF is the deliverable
 
                 result = {
                     "category": category,
                     "elapsed":  round(time.time() - t0, 1),
-                    "filename": filename,
+                    "pdf_filename":  pdf_filename,
+                    "docx_filename": docx_filename,
                     "score_before": audit.get("match_score_before"),
                     "score_after":  audit.get("final_score"),
                     "red_flags":    audit.get("red_flags", []),
                     "missing":      audit.get("missing_keywords", []),
+                    "warnings":     audit.get("validation_warnings", []),
                 }
                 jd = company = ""
             except Exception as exc:

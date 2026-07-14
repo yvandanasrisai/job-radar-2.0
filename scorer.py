@@ -153,13 +153,42 @@ _SPONS_YES_RE = re.compile(
 # ---------------------------------------------------------------------------
 # Title / keyword helpers
 # ---------------------------------------------------------------------------
+# NOTE: bare "engineer" removed — it let unrelated roles (HCM Engineer,
+# Sales Engineer, DevOps…) leak through as partially-relevant titles.
 _PARTIAL_TITLE_WORDS = {
     "data", "scientist", "machine", "learning", "ai", "analytics",
-    "engineer", "nlp", "generative", "llm", "research", "applied",
+    "nlp", "generative", "llm", "research", "applied",
     "decision", "associate", "quantitative", "forecasting", "predictive",
     "gen ai", "genai", "intelligence", "computer vision", "cv engineer",
     "statistician", "modeler", "modeling", "inference",
 }
+
+# Role families the user targets: DS / ML / AI / data-analytics / AI-research.
+# Titles in-family get a bonus; engineer/developer titles OUTSIDE the family
+# score zero on title (and are hard-flagged off_family in filters.py).
+ROLE_FAMILY_RE = re.compile(
+    r"data\s*scien|machine\s*learning|\bml\b|artificial\s*intelligence|"
+    r"\bai\b|gen\s*ai|genai|generative|\bllm\b|\bnlp\b|deep\s*learning|"
+    r"data\s*analy|business\s*intelligen|analytics|applied\s*scientist|"
+    r"research\s*(scientist|analyst|engineer)|decision\s*scien|"
+    r"quantitative|computer\s*vision|statistic|forecast|predictive|"
+    r"recommender|data\s*engineer",
+    re.IGNORECASE,
+)
+
+_GENERIC_ENGINEER_RE = re.compile(
+    r"\b(engineer|developer|programmer|architect)\b", re.IGNORECASE)
+
+
+def is_role_family(title: str) -> bool:
+    return bool(ROLE_FAMILY_RE.search(title or ""))
+
+
+def is_off_family_engineer(title: str) -> bool:
+    """An engineer/developer title with NO DS/ML/AI-family signal —
+    e.g. 'HCM Engineer', 'Sales Engineer', 'DevOps Engineer'."""
+    t = title or ""
+    return bool(_GENERIC_ENGINEER_RE.search(t)) and not is_role_family(t)
 
 _ENTRY_SIGNALS = {
     "associate", "junior", "jr.", "entry", "entry-level",
@@ -403,10 +432,14 @@ def score_job(job: dict) -> dict:
     # ── Title relevance (25) — seniority does NOT add weight ────────────────
     is_entry  = any(e in f" {title} " for e in _ENTRY_SIGNALS)
     is_senior = any(s in f" {title} " for s in _SENIOR_SIGNALS)
-    if any(t in title for t in TARGET_TITLES):
+    if is_off_family_engineer(title):
+        title_score = 0                          # HCM/Sales/DevOps Engineer etc.
+    elif any(t in title for t in TARGET_TITLES):
         title_score = 25
     elif any(w in title for w in _PARTIAL_TITLE_WORDS):
         title_score = 15
+        if is_role_family(title):
+            title_score = min(25, title_score + 10)  # DS/ML/AI family bonus
     else:
         title_score = 0
     if is_senior:

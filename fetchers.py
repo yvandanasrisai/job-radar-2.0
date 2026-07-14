@@ -630,11 +630,53 @@ _LI_EMAIL_JOB_RE = re.compile(
     r'https?://(?:www\.)?linkedin\.com/(?:comm/)?jobs/view/(\d+)',
     re.IGNORECASE,
 )
-# Indeed job key extracted from viewjob or redirect URLs
-_INDEED_JOB_RE = re.compile(
-    r'https?://(?:www\.)?indeed\.com/(?:viewjob|rc/clk)[^"<>\s]*[?&]jk=([a-f0-9]+)',
-    re.IGNORECASE,
-)
+# Indeed job key: the canonical 16-char hex 'jk' appears as a query param in
+# viewjob/rc/clk links AND inside cts.indeed.com click-tracking redirects.
+# Match jk= ANYWHERE (modern alert emails wrap everything in trackers), plus a
+# generic indeed-link catcher for URLs whose jk is encoded in the redirect.
+_INDEED_JK_RE = re.compile(r'[?&/]jk=([0-9a-f]{10,24})', re.IGNORECASE)
+_INDEED_LINK_RE = re.compile(
+    r'https?://[^"<>\s]*(?:indeed\.com|cts\.indeed\.com)[^"<>\s]*',
+    re.IGNORECASE)
+_INDEED_JOB_RE = _INDEED_JK_RE  # back-comcompat alias
+
+
+def _extract_indeed_keys(body: str) -> list[str]:
+    """All Indeed job keys in an alert email. Direct jk= params first; then
+    follow cts.indeed.com redirects whose jk is buried in the target URL."""
+    from urllib.parse import unquote
+    keys: list[str] = []
+    # 1) direct jk= params (covers viewjob, rc/clk, and most trackers)
+    keys.extend(_INDEED_JK_RE.findall(body))
+    # 2) cts redirect wrappers — the real URL (with jk) is URL-encoded inside
+    for link in _INDEED_LINK_RE.findall(body):
+        dec = unquote(link)
+        keys.extend(_INDEED_JK_RE.findall(dec))
+    # dedupe, keep order
+    return list(dict.fromkeys(k.lower() for k in keys))
+
+
+# LinkedIn posted-time + reposted markers (guest HTML)
+_POSTED_TIME_RE = re.compile(
+    r'posted-time-ago__text[^>]*>\s*([^<]+?)\s*<', re.IGNORECASE)
+_REPOSTED_RE = re.compile(r'\breposted\b', re.IGNORECASE)
+
+
+def _posted_time_text(html: str) -> str:
+    """Human posted-time from LinkedIn guest HTML ('3 days ago', 'Reposted…')."""
+    m = _POSTED_TIME_RE.search(html or "")
+    return m.group(1).strip() if m else ""
+
+
+def _detect_reposted(html: str) -> bool:
+    """True when LinkedIn marks the posting as reposted (stale/ghost signal).
+    The 'Reposted' label sits in the posted-time span; the '--new' modifier
+    marks genuinely fresh posts."""
+    txt = _posted_time_text(html)
+    if txt and _REPOSTED_RE.search(txt):
+        return True
+    # some guest pages carry it as a class/text near the topcard metadata
+    return bool(_REPOSTED_RE.search((html or "")[:20000]))
 
 
 def _fetch_linkedin_job_data(job_id: str) -> dict | None:
@@ -674,6 +716,8 @@ def _fetch_linkedin_job_data(job_id: str) -> dict | None:
                     "description":      (data.get("description") or "")[:5000],
                     "posted_at":        data.get("datePosted"),
                     "company_industry": _detect_company_industry(soup),
+                    "reposted":         _detect_reposted(resp.text),
+                    "posted_ago":       _posted_time_text(resp.text),
                 }
             except Exception:
                 pass
@@ -763,8 +807,8 @@ def fetch_gmail_jobs() -> list[dict]:
                                     })
 
                         elif is_indeed:
-                            # Extract Indeed job keys → canonical viewjob URLs
-                            indeed_keys = list(dict.fromkeys(_INDEED_JOB_RE.findall(body)))
+                            # Extract Indeed job keys (direct jk= + cts redirects)
+                            indeed_keys = _extract_indeed_keys(body)
                             for jk in indeed_keys[:15]:
                                 if jk in seen_ids:
                                     continue

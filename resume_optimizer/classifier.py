@@ -1,9 +1,22 @@
 import os
+import re
 import sys
-import anthropic
+from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=r"C:\JobRadar\.env")
+
+# llm.py lives at the project root; web_app.py/optimize.py only put
+# resume_optimizer/ on sys.path, so ensure the root is importable too.
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+try:
+    from llm import log_spend, HAIKU
+except ImportError:
+    HAIKU = "claude-haiku-4-5"
+    def log_spend(*a, **k):   # pragma: no cover — spend logging is best-effort
+        pass
 
 RESUME_MAP = {
     "data_scientist":            r"C:\JobRadar\resumes\resume1.txt",
@@ -15,7 +28,7 @@ RESUME_MAP = {
     "healthcare_data_scientist": r"C:\JobRadar\resumes\resume7.txt",
 }
 
-WARN_PLACEHOLDER: set = set()  # all resumes now filled in
+WARN_PLACEHOLDER: set = set()
 
 _PROMPT = """Classify this job description into exactly one category. Reply with ONLY the category name, nothing else.
 
@@ -32,15 +45,46 @@ JD (first 2000 chars):
 {jd}"""
 
 
-def classify_jd(jd_text: str) -> str:
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        sys.exit("ERROR: ANTHROPIC_API_KEY not set in C:\\JobRadar\\.env")
+def _classify_offline(jd_text: str) -> str:
+    """Keyword heuristic when Anthropic API is unavailable."""
+    t = (jd_text or "").lower()
+    healthcare = any(k in t for k in (
+        "healthcare", "health care", "pharma", "clinical", "hospital",
+        "humana", "optum", "cvs", "cigna", "unitedhealth", "payer"))
+    if healthcare and any(k in t for k in ("data scientist", "machine learning", "ml ")):
+        return "healthcare_data_scientist"
+    if any(k in t for k in ("applied scientist", "research scientist")):
+        return "applied_scientist"
+    if any(k in t for k in ("business intelligence", "bi analyst", "data analyst",
+                            "tableau", "power bi", "looker", "dashboard", "reporting")):
+        return "data_analyst"
+    if any(k in t for k in ("data engineer", "etl", "data pipeline", "dbt",
+                            "data warehouse", "spark")):
+        return "data_engineer"
+    if any(k in t for k in ("mlops", "model deployment", "feature store",
+                            "ml engineer", "machine learning engineer")):
+        return "ml_engineer"
+    if any(k in t for k in ("genai", "llm", "rag", "ai engineer", "nlp engineer",
+                            "artificial intelligence engineer")):
+        return "ai_engineer"
+    return "data_scientist"
 
-    client = anthropic.Anthropic()
-    response = client.messages.create(
-        model="claude-haiku-4-5-20251001",
-        max_tokens=20,
-        messages=[{"role": "user", "content": _PROMPT.format(jd=jd_text[:2000])}],
-    )
-    category = response.content[0].text.strip().lower()
-    return category if category in RESUME_MAP else "data_scientist"
+
+def classify_jd(jd_text: str) -> str:
+    """Classify JD into a resume family. Falls back offline if API fails."""
+    if not os.getenv("ANTHROPIC_API_KEY"):
+        return _classify_offline(jd_text)
+    try:
+        import anthropic
+        client = anthropic.Anthropic()
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=20,
+            messages=[{"role": "user", "content": _PROMPT.format(jd=jd_text[:2000])}],
+        )
+        log_spend(HAIKU, "resume_classify_jd",
+                 response.usage.input_tokens, response.usage.output_tokens)
+        category = response.content[0].text.strip().lower()
+        return category if category in RESUME_MAP else "data_scientist"
+    except Exception:
+        return _classify_offline(jd_text)

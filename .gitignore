@@ -31,13 +31,24 @@ slug_results.txt
 applications/
 profile.json
 jobs.db.bak
+jobs.db.bak-*
 resume_optimizer/hero_resume.txt
 
-# ── Browser session data (LinkedIn cookies/tokens — never commit) ─────────
+# ── Browser session data (LinkedIn/Workday cookies/tokens — never commit) ──
 autofill/browser_profile/
+autofill/browser_profile_chrome/
+autofill/playwright-browsers/
+autofill/.browser.lock
+
+# ── Autofill diagnostic output (screenshots, per-run summaries) ───────────
+autofill/*_summary.json
+autofill/unknown_questions.json
 
 # ── Log files ──────────────────────────────────────────────────────────────
 *.log
+
+# ── Claude Code local tool config (machine-specific, not for distribution) ─
+.claude/
 
 # ── Python artifacts ───────────────────────────────────────────────────────
 __pycache__/

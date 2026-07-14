@@ -9,6 +9,11 @@ from docx.enum.table import WD_ALIGN_VERTICAL
 from docx.oxml.ns import qn
 from docx.oxml import OxmlElement
 
+try:
+    from resume_optimizer.textclean import prose, sanitize
+except ImportError:  # running via make_docx.py (sys.path = this dir)
+    from textclean import prose, sanitize
+
 NAVY  = RGBColor(0x15, 0x26, 0x45)
 GREY  = RGBColor(0x55, 0x55, 0x55)
 BLACK = RGBColor(0x1a, 0x1a, 0x1a)
@@ -170,7 +175,8 @@ def write_docx(data: dict, output_path: str) -> str:
 
     p = _para(doc, WD_ALIGN_PARAGRAPH.CENTER)
     _tight(p, before=0, after=1)
-    _run(p, data.get("title", ""), size=8.5, color=GREY)
+    tagline = data.get("headline") or data.get("title", "")
+    _run(p, sanitize(tagline), size=8.5, color=GREY)
 
     p = _para(doc, WD_ALIGN_PARAGRAPH.CENTER)
     _tight(p, before=0, after=2)
@@ -184,41 +190,43 @@ def write_docx(data: dict, output_path: str) -> str:
     _section_header(doc, "PROFESSIONAL SUMMARY")
     p = _para(doc)
     _tight(p, before=0, after=2)
-    _run(p, data.get("summary", ""), size=8)
+    _run(p, prose(data.get("summary", "")), size=8)
 
     # ── TECHNICAL SKILLS ─────────────────────────────────────────────────────
     _section_header(doc, "TECHNICAL SKILLS")
     for grp in data.get("skills", []):
         p = _para(doc)
         _tight(p, before=0, after=1)
-        _run(p, f"{grp['category']}: ", size=8, bold=True)
-        _run(p, grp['items'], size=8)
+        _run(p, f"{sanitize(grp.get('category', ''))}: ", size=8, bold=True)
+        _run(p, sanitize(grp.get("items", "")), size=8)
 
     # ── PROFESSIONAL EXPERIENCE ───────────────────────────────────────────────
     _section_header(doc, "PROFESSIONAL EXPERIENCE")
     for exp in data.get("experience", []):
-        _two_col_row(doc, f"{exp['title']}  |  {exp['company']}", exp.get("dates", ""))
+        left = f"{sanitize(exp.get('title', ''))}  |  {sanitize(exp.get('company', ''))}"
+        _two_col_row(doc, left, sanitize(exp.get("dates", "")))
         for b in exp.get("bullets", []):
-            _bullet(doc, b)
+            _bullet(doc, prose(b))
         sp = _para(doc)
         _tight(sp, before=0, after=2)
 
     # ── KEY PROJECTS ──────────────────────────────────────────────────────────
     _section_header(doc, "KEY PROJECTS")
     for proj in data.get("projects", []):
-        tech = proj.get("tech", "")
-        url = proj.get("url", "")
-        name_text = proj['name'] + (f"   ({tech})" if tech else "")
+        tech = sanitize(proj.get("tech", ""))
+        url = sanitize(proj.get("url", ""))
+        name = sanitize(proj.get("name", ""))
+        name_text = name + (f"   ({tech})" if tech else "")
         if url:
             _two_col_row(doc, name_text, url, left_bold=True)
         else:
             p = _para(doc)
             _tight(p, before=0, after=1)
-            _run(p, proj['name'], size=8, bold=True)
+            _run(p, name, size=8, bold=True)
             if tech:
                 _run(p, f"   ({tech})", size=8, italic=True)
         for b in proj.get("bullets", []):
-            _bullet(doc, b)
+            _bullet(doc, prose(b))
         sp = _para(doc)
         _tight(sp, before=0, after=1)
 
@@ -226,22 +234,23 @@ def write_docx(data: dict, output_path: str) -> str:
     if data.get("leadership"):
         _section_header(doc, "LEADERSHIP & ACHIEVEMENTS")
         for b in data["leadership"]:
-            _bullet(doc, b)
+            _bullet(doc, prose(b))
 
     # ── EDUCATION ────────────────────────────────────────────────────────────
     _section_header(doc, "EDUCATION")
     for edu in data.get("education", []):
-        _two_col_row(doc, edu.get('degree', ''), edu.get("dates", ""))
+        _two_col_row(doc, sanitize(edu.get("degree", "")),
+                     sanitize(edu.get("dates", "")))
         p = _para(doc)
         _tight(p, before=0, after=2)
-        _run(p, edu.get("school", ""), size=8)
+        _run(p, sanitize(edu.get("school", "")), size=8)
 
     # ── CERTIFICATIONS ───────────────────────────────────────────────────────
     if data.get("certifications"):
         p = _para(doc)
         _tight(p, before=2, after=0)
         _run(p, "Certifications: ", size=8, bold=True, color=NAVY)
-        _run(p, data["certifications"], size=8)
+        _run(p, sanitize(data["certifications"]), size=8)
 
     doc.save(output_path)
     return output_path

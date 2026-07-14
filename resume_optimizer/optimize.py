@@ -19,6 +19,7 @@ load_dotenv(dotenv_path=r"C:\JobRadar\.env")
 from classifier import classify_jd, RESUME_MAP, WARN_PLACEHOLDER
 from rewriter import rewrite_resume
 from pdf_writer import write_pdf
+from docx_writer import write_docx
 
 OUTPUT_DIR = Path(__file__).parent / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
@@ -74,18 +75,30 @@ def run(jd_text: str, company: str = "") -> str:
     for sk in audit.get("skipped_sections", []):
         print(f"  Would-be-skipped: {sk}")
     if audit.get("final_score") is not None:
-        print(f"  Final score (after rewrite): {audit['final_score']}/100\n")
+        print(f"  Final score (after rewrite): {audit['final_score']}/100")
+    for w in audit.get("validation_warnings", []):
+        print(f"  QUALITY WARNING: {w}")
+    print()
 
-    slug = (company or category).replace(" ", "_").lower()[:30]
-    filename = f"tailored_{slug}_{int(time.time())}.pdf"
-    out_path  = OUTPUT_DIR / filename
+    slug      = (company or category).replace(" ", "_").lower()[:30]
+    stem      = f"tailored_{slug}_{int(time.time())}"
+    pdf_path  = OUTPUT_DIR / f"{stem}.pdf"
+    docx_path = OUTPUT_DIR / f"{stem}.docx"
 
-    print("  [3/3] Generating PDF ...", end=" ", flush=True)
-    write_pdf(data, str(out_path))
+    print("  [3/3] Generating PDF + DOCX ...", end=" ", flush=True)
+    write_pdf(data, str(pdf_path))
+    try:
+        write_docx(data, str(docx_path))
+    except Exception as exc:
+        print(f"\n  (DOCX generation failed, PDF still saved: {exc})", end=" ")
+        docx_path = None
     elapsed = round(time.time() - t0, 1)
     print("done")
-    print(f"\n  Saved → {out_path}  ({elapsed}s)\n")
-    return str(out_path)
+    print(f"\n  Saved PDF  → {pdf_path}")
+    if docx_path:
+        print(f"  Saved DOCX → {docx_path}")
+    print(f"  ({elapsed}s)\n")
+    return str(pdf_path)
 
 
 def main():

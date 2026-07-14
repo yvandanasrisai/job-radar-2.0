@@ -59,7 +59,12 @@ def _safe(part: str) -> str:
 
 def _resume_text_from_json(data: dict) -> str:
     """Flatten a resume JSON into plain text for deterministic coverage scoring."""
-    chunks = [data.get("title", ""), data.get("summary", "")]
+    chunks = [
+        data.get("role", ""),
+        data.get("headline", ""),
+        data.get("title", ""),
+        data.get("summary", ""),
+    ]
     for grp in data.get("skills", []):
         chunks.append(grp.get("category", "")); chunks.append(grp.get("items", ""))
     for exp in data.get("experience", []):
@@ -99,11 +104,18 @@ _GROUP_HINTS = (
 
 
 def _inject_keywords(data: dict, missing: list[str], jd_title: str) -> dict:
-    """0-token reuse: mirror the JD title and blend at most 8 missing keywords
+    """0-token reuse: set ATS `title` from a clean role string (never paste raw
+    JD grades into the visible headline) and blend at most 8 missing keywords
     into the existing skill groups they plausibly belong to."""
     out = json.loads(json.dumps(data))     # deep copy
     if jd_title:
-        out["title"] = jd_title
+        # ATS coverage uses `title`; keep authored `role`/`headline` intact.
+        # Only fill title when missing — never clobber a clean role with a
+        # scraped "Software Engineer III, Google Ads"-style JD title.
+        if not out.get("title") and not out.get("role"):
+            out["title"] = jd_title
+        elif not out.get("title") and out.get("role"):
+            out["title"] = out["role"]
     skills = out.setdefault("skills", [])
     if not missing or not skills:
         return out
@@ -133,11 +145,17 @@ def _micro_diff(base_json: dict, jd: str, missing: list[str]) -> dict:
     """One small Haiku call: swap keywords + retune summary for a same-family JD."""
     system = (
         "You adapt a resume JSON to a new job with MINIMAL edits. Rules: keep every "
-        "company, title, date, school VERBATIM. Only (a) update the top-level "
-        "\"title\" to the JD's role, (b) rewrite the \"summary\" (exactly 3 sentences, "
-        "no em-dashes, no filler words, no tool dump), and (c) work the listed missing "
-        "keywords into the skills groups they credibly belong to (never a new dump "
-        "group, never an industry word as a skill). Do NOT invent experience or "
+        "company, date, school VERBATIM. Allowed role family only: Data Scientist, "
+        "Data Analyst, ML Engineer, AI Engineer, Applied Scientist, Data Engineer. "
+        "Update (a) \"role\" to ONE adjacent-family target role, (b) \"title\" to that "
+        "same role (clean ATS string — no grades/levels/team names from the JD), "
+        "(c) \"headline\" as \"Role | Specialty | Domain\" (no Associate/Senior/III/"
+        "Corporate/Experienced Hire/team names), (d) every experience \"title\" to that "
+        "same role, (e) rewrite the \"summary\" (exactly 3 sentences; open with the "
+        "same role; use '4+ years' unless the JD is junior/associate — then omit the "
+        "year count; no em-dashes, no filler, no tool dump), and (f) work the listed "
+        "missing keywords into the skills groups they credibly belong to (never a new "
+        "dump group, never an industry word as a skill). Do NOT invent experience or "
         "metrics, and never repeat the same number twice in the resume. "
         "Output ONLY the full resume JSON."
     )
@@ -202,16 +220,18 @@ def tailor_for(application_id: int, interactive: bool = False) -> dict:
     jd_title = app.get("title") or ""
     company_norm = _norm_company(company)
 
-    # Self-heal a missing/short JD for LinkedIn rows via the guest API (0 login).
+    # Self-heal a missing/short/truncated JD for LinkedIn rows via the guest
+    # API (0 login, 0 tokens). <2000 chars usually means the old 1500-char
+    # storage cap chopped off the qualifications — re-fetch the full text.
     url = app.get("url") or ""
-    if len(jd) < 120 and "linkedin.com" in url:
+    if len(jd) < 2000 and "linkedin.com" in url:
         m = re.search(r"(\d{7,})", url)
         if m:
             try:
                 from fetchers import fetch_linkedin_jd_guest
                 from database import set_job_description
                 got = fetch_linkedin_jd_guest(m.group(1))
-                if got and len(got) >= 120:
+                if got and len(got) > len(jd):
                     jd = got
                     set_job_description(app["job_id"], jd)
             except Exception:
@@ -252,9 +272,22 @@ def tailor_for(application_id: int, interactive: bool = False) -> dict:
         if data is None:
             if interactive:
                 from resume_optimizer.rewriter import rewrite_resume
-                data = rewrite_resume(jd, _load_base_resume(role_family),
-                                      company=company)
-                path_used = "full_rewrite_api"
+                try:
+                    data = rewrite_resume(jd, _load_base_resume(role_family),
+                                          company=company)
+                    path_used = "full_rewrite_api"
+                except Exception as e:
+                    # Credits / API down: fall back to best same-family library
+                    # resume with keyword injection (0 tokens) so autofill can
+                    # still proceed with a usable PDF.
+                    fam = library_best_for_family(role_family)
+                    if fam and fam.get("resume_json"):
+                        base_json = json.loads(fam["resume_json"])
+                        miss = missing_keywords(jd, _resume_text_from_json(base_json))
+                        data = _inject_keywords(base_json, miss, jd_title)
+                        path_used = "family_fallback_no_api"
+                    else:
+                        raise
             else:
                 # Budget-first: hand off to the scheduled subscription session.
                 update_application_tailoring(application_id, status="needs_rewrite",

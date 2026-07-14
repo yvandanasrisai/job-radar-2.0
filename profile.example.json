@@ -1,0 +1,142 @@
+{
+  "_note": "Copy this file to profile.json and fill in YOUR real facts. This is the answer bank the autofill engine (autofill/answers.py) uses to fill job applications — name, address, work history, screener answers, and the essay facts an LLM is allowed to draw from. profile.json is gitignored: it holds personal data and is never committed. Set any value to null to make the engine PARK that question for your manual review instead of guessing.",
+  "schema_version": 2,
+
+  "personal": {
+    "first_name": "Jane",
+    "last_name": "Doe",
+    "full_name": "Jane Doe",
+    "middle_name": null,
+    "email": "your_email@gmail.com",
+    "phone": "(555) 123-4567",
+    "linkedin": "https://www.linkedin.com/in/your-handle",
+    "address": {
+      "street": "123 Main St",
+      "city": "Austin",
+      "state": "Texas",
+      "zip": "73301",
+      "country": "United States"
+    },
+    "urls": {
+      "linkedin": "https://www.linkedin.com/in/your-handle",
+      "github": "https://github.com/your-handle",
+      "portfolio": ""
+    }
+  },
+
+  "work_authorization": {
+    "authorized_to_work_us": true,
+    "requires_sponsorship_now_or_future": false,
+    "citizenship_status": true
+  },
+
+  "eeo_demographics": {
+    "_note": "Voluntary self-identification. Used only for the optional EEO section most ATS forms include — never a factor in scoring or filtering.",
+    "gender": "Female",
+    "race": "Asian",
+    "hispanic_or_latino": false,
+    "sexual_orientation": "Heterosexual",
+    "lgbtq": false,
+    "disability": false,
+    "veteran": false
+  },
+
+  "education": [
+    {
+      "school": "Example University",
+      "degree": "M.S. in Data Science",
+      "start": "2023-08",
+      "end": "2025-05",
+      "location": "Austin, TX"
+    }
+  ],
+
+  "experience": [
+    {
+      "company": "Example Corp",
+      "title": "Data Scientist",
+      "start": "2021-06",
+      "end": "2023-06",
+      "bullets": [
+        "One factual, specific accomplishment with a real metric — this is what the essay-writing LLM is allowed to draw from, so keep it true and concrete.",
+        "A second factual bullet. Never invent numbers or scope beyond what actually happened here."
+      ]
+    }
+  ],
+
+  "certifications": [],
+
+  "application_answers": {
+    "_note": "Standard screener answers. null = never guess, park for review instead.",
+    "desired_compensation": "90,000",
+    "desired_compensation_numeric": "90000",
+    "current_employer": "N/A",
+    "current_title": "N/A",
+    "previous_employer": "Example Corp",
+    "previous_title": "Data Scientist",
+    "notice_period": "Immediately available",
+    "earliest_start_date": "Immediately",
+    "willing_to_relocate": true,
+    "open_to_remote": true,
+    "open_to_hybrid": true,
+    "open_to_onsite": true,
+    "willing_to_travel": true,
+    "travel_percentage_ok": "Up to 25%",
+    "over_18": true,
+    "security_clearance": false,
+    "worked_for_us_government": false,
+    "relatives_at_company": false,
+    "referred_by_employee": false,
+    "referral_name": "N/A",
+    "agree_background_check": true,
+    "agree_drug_test": true,
+    "non_compete_agreement": false,
+    "gpa": null,
+    "highest_education": "Master's Degree",
+    "graduation_date": "May 2025",
+    "field_of_study": "Data Science",
+    "languages": null,
+    "pronouns": "She/Her",
+    "how_did_you_hear": "LinkedIn",
+    "shift_availability": "Full-time, standard business hours",
+    "authorized_without_restriction": true,
+    "years_of_experience_default": 5
+  },
+
+  "screeners": {
+    "how_did_you_hear": "LinkedIn",
+    "ai_policy_acknowledge": true,
+    "willing_weekends": null,
+    "willing_nights": null,
+    "willing_overtime": null,
+    "willing_to_relocate": true,
+    "open_to_remote": true,
+    "open_to_onsite": true,
+    "open_to_hybrid": true,
+    "shift_availability": "Full-time, standard business hours"
+  },
+
+  "skills": [
+    { "name": "Python", "years": 4 },
+    { "name": "SQL", "years": 4 },
+    { "name": "Machine Learning", "years": 3 }
+  ],
+
+  "essays": {
+    "_note": "facts[] is the ONLY material the free-text/essay LLM is allowed to draw from — it will never invent an employer, metric, or claim that isn't in here.",
+    "facts": [
+      "One true, specific accomplishment worth mentioning in a cover-letter-style answer.",
+      "M.S. in Data Science from Example University"
+    ],
+    "templates": {
+      "why_company": "I am interested in {company} because the role aligns with my background in data science and ML engineering."
+    },
+    "llm_enabled": true
+  },
+
+  "learned_answers": {
+    "_note": "Auto-populated by the autofill engine as it learns short, safe, reusable answers from successful fills. Start empty.",
+    "global": {},
+    "by_company": {}
+  }
+}

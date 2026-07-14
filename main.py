@@ -23,7 +23,7 @@ from database import (
 from fetchers import (
     fetch_greenhouse_jobs, fetch_lever_jobs, fetch_ashby_jobs,
     fetch_rss_jobs, fetch_gmail_jobs,
-    fetch_linkedin_jobs, fetch_workday_jobs, fetch_builtin_jobs,
+    fetch_linkedin_jobs, fetch_workday_jobs,
 )
 from scorer import (
     score_job, is_usa_job, load_blocked_companies,
@@ -48,7 +48,8 @@ _TIER_B_SCORE = 70    # below this (but >= SCORE_THRESHOLD) => flag "low_fit"
 # <1h + good score jumps the line. Speed-to-apply is the whole point.
 _QUEUE_MAX_AGE_H = 24.0
 _HOT_AGE_H = 1.0
-_JD_TRIM = 1500     # chars of JD stored for queued jobs (tracker preview)
+_JD_TRIM = 6000     # chars of JD stored for queued jobs — must reach past the
+                    # "about the company" intro so qualifications survive
 
 
 def _assign_tier(score: int, is_priority: bool) -> tuple[str | None, str | None]:
@@ -66,6 +67,44 @@ def _hours_ago(job: dict) -> float | None:
     if h is None:
         h = _hours_from_posted_at(job.get("posted_at"))
     return h
+
+
+def _location_rank(location: str) -> int:
+    """Which location to keep when the same role is posted to many cities:
+    user's state (TX) first, then Remote, then anything else."""
+    loc = (location or "").lower()
+    if "tx" in loc.split(",")[-1] or "texas" in loc or "plano" in loc \
+            or "dallas" in loc or "austin" in loc or "houston" in loc:
+        return 0
+    if "remote" in loc or "united states" in loc.strip().lower():
+        return 1
+    return 2
+
+
+def _collapse_multi_location(jobs: list[dict]) -> tuple[list[dict], int]:
+    """Same company+title posted to N locations = ONE application. Keep the
+    best-located representative; drop siblings entirely (never scraped again
+    this run; per-run only — cross-run repeats are caught by seen/ghost)."""
+    import ghost as _ghost
+    best: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    singles: list[dict] = []
+    for j in jobs:
+        company = (j.get("company") or "").strip()
+        title = (j.get("title") or "").strip()
+        if not company or not title:
+            singles.append(j)      # can't key it — pass through
+            continue
+        key = (_ghost._normalize(company), _ghost._norm_title(title))
+        if key not in best:
+            best[key] = j
+            order.append(key)
+        else:
+            if _location_rank(j.get("location", "")) < \
+                    _location_rank(best[key].get("location", "")):
+                best[key] = j
+    kept = singles + [best[k] for k in order]
+    return kept, len(jobs) - len(kept)
 
 
 def _queue_priority(score: int, hours: float | None, is_priority: bool,
@@ -163,7 +202,8 @@ def main():
             ("Gmail",       fetch_gmail_jobs),
             ("LinkedIn",    lambda: fetch_linkedin_jobs(quick=False)),
             ("Workday",     fetch_workday_jobs),
-            ("BuiltIn",     fetch_builtin_jobs),
+            # BuiltIn removed — api.builtin.com/jobs returns 404 on every query
+            # (endpoint retired). Was contributing 0 jobs and only errors.
         ]
 
     for name, fetcher in fetchers:
@@ -175,6 +215,13 @@ def main():
             log(f"{name} FAILED: {traceback.format_exc()}")
 
     log(f"Total fetched: {len(all_jobs)}")
+
+    # ── Multi-location collapse: the same company+title posted to N cities is
+    # ONE application — keep a single representative (prefer TX → Remote →
+    # first seen) and drop siblings BEFORE mark_seen so they never requeue. ──
+    all_jobs, n_collapsed = _collapse_multi_location(all_jobs)
+    if n_collapsed:
+        log(f"Collapsed {n_collapsed} duplicate multi-location postings")
 
     # ── Process ────────────────────────────────────────────────────────────
     new_count = skipped_intl = skipped_old = skipped_agency = scored_count = 0
@@ -255,6 +302,18 @@ def main():
                     and low_flag is None
                     and hours is not None and hours <= _QUEUE_MAX_AGE_H
                 )
+                # Alert-email jobs (LinkedIn/Indeed) often arrive with a thin or
+                # missing JD (rate-limited enrichment) → they score low and get
+                # starved. Rescue them: if the title is squarely in the target
+                # role family, queue even at low_fit tier (source-scoped).
+                src = (job.get("source") or "").lower()
+                if (not queue_it and src in ("linkedin", "indeed", "gmail")
+                        and scorer.is_role_family(job.get("title", ""))
+                        and not scorer.is_off_family_engineer(job.get("title", ""))
+                        and low_flag == "low_fit"
+                        and (hours is None or hours <= _QUEUE_MAX_AGE_H)):
+                    queue_it = True
+                    tier = tier or "B"
 
                 save_scored_job(
                     job_id            = job_id,

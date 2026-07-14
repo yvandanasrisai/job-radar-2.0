@@ -17,12 +17,15 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 HAIKU = "claude-haiku-4-5"
-SONNET = "claude-sonnet-4-6"
+SONNET = "claude-sonnet-5"
 
-# $ per 1M tokens (input, output)
+# $ per 1M tokens (input, output). Sonnet 5 intro pricing through 2026-08-31
+# is $2/$10; we log the intro rate while it applies (today < that cutoff).
 _PRICING = {
     HAIKU:  (1.00, 5.00),
-    SONNET: (3.00, 15.00),
+    SONNET: (2.00, 10.00),
+    "claude-sonnet-4-6": (3.00, 15.00),
+    "claude-sonnet-5": (2.00, 10.00),
 }
 
 _client = None
@@ -47,6 +50,13 @@ def _ensure_spend_table(con: sqlite3.Connection):
             cost       REAL
         )
     """)
+
+
+def log_spend(model: str, purpose: str, in_tokens: int, out_tokens: int) -> float:
+    """Public entry point for callers that make their own client.messages.create()
+    calls (e.g. resume_optimizer/rewriter.py) but still want spend tracked in the
+    shared `spend` table. Returns the computed cost in USD."""
+    return _log_spend(model, purpose, in_tokens, out_tokens)
 
 
 def _log_spend(model: str, purpose: str, in_tokens: int, out_tokens: int):
